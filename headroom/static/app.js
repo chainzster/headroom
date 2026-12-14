@@ -67,6 +67,7 @@
 
     var alert = $("alert"), msgs = [];
     if (s.monitor && s.monitor.error) msgs.push("Could not read quota: " + s.monitor.error);
+    if (s.monitor && s.monitor.storage_error) msgs.push("Could not save reading: " + s.monitor.storage_error);
     if (r) {
       $("free").textContent = fmtBytes(r.free);
       $("percent").textContent = r.percent.toFixed(1) + "%";
@@ -86,7 +87,7 @@
       $("updated").textContent = "Waiting for first reading…";
     }
     alert.hidden = msgs.length === 0;
-    alert.className = "alert lvl-" + (s.monitor && s.monitor.error ? "critical" : lvl);
+    alert.className = "alert lvl-" + (s.monitor && (s.monitor.error || s.monitor.storage_error) ? "critical" : lvl);
     alert.textContent = msgs.join(" ");
   }
 
@@ -439,7 +440,11 @@
     pollTimer = setTimeout(function () {
       getJSON("api/reclaim").then(function (d) {
         renderReclaim(d);
-        if (d.scanning) pollScan(); else loadDirs();
+        if (d.scanning) pollScan(); else {
+          loadDirs();
+          getJSON("api/status").then(renderStatus);
+          loadHistory();
+        }
       });
     }, 5000);
   }
@@ -448,7 +453,12 @@
     var btn = $("rescan");
     btn.disabled = true; btn.textContent = "Scanning…";
     fetch("api/rescan", { method: "POST", credentials: "same-origin", headers: { "X-Headroom": "1" } })
-      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); pollScan(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        getJSON("api/status").then(renderStatus);
+        loadHistory();
+        pollScan();
+      })
       .catch(function (e) { btn.disabled = false; btn.textContent = "Rescan now"; $("reclaim-meta").textContent = "Could not start scan: " + e.message; });
   });
 

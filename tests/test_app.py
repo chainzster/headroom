@@ -200,3 +200,50 @@ def test_v11_dir_tree_gets_freeable_column(tmp_path):
     store.save_scan("/h", 10, [("a", 5, 2)], 0.1, 7, {"ok": 1})
     assert store.dir_listing("", 5)["directories"][0]["freeable"] == 2
     assert store.reclaim_report() == {"ok": 1}
+
+
+def test_poll_survives_storage_error_and_serves_live_reading(env, monkeypatch):
+    import sqlite3
+    cfg, store, mon, _ = env
+    client = create_app(cfg, store, mon).test_client()
+
+    # Seed an older 100% reading in the DB.
+    G = 1024 ** 3
+    store.add_reading(1000 * G, 1000 * G, ts=int(time.time()) - 3600)
+
+    # Simulate SQLite failing with "database or disk is full" on write.
+    real_add = store.add_reading
+    def fail_add(*args, **kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+    monkeypatch.setattr(store, "add_reading", fail_add)
+
+    # poll_once must not raise, must record storage_error, and /api/status must
+    # still serve the fresh 85% reading from memory.
+    mon.poll_once()
+    assert mon.last_error is None
+    assert "disk is full" in (mon.storage_error or "")
+    r = client.get("/headroom/api/status").get_json()
+    assert r["reading"]["percent"] == 85.0
+    assert "disk is full" in r["monitor"]["storage_error"]
+
+    # Once disk space returns, the next poll saves normally and clears the error.
+    monkeypatch.setattr(store, "add_reading", real_add)
+    mon.poll_once()
+    assert mon.storage_error is None
+    assert store.latest_reading()["used"] == 850 * G
+
+
+def test_rescan_also_polls_quota(env):
+    cfg, store, mon, _ = env
+    client = create_app(cfg, store, mon).test_client()
+    assert store.latest_reading() is None
+
+    r = client.post("/headroom/api/rescan", headers={"X-Headroom": "1"})
+    assert r.status_code in (200, 202)
+    assert store.latest_reading() is not None
+    assert client.get("/headroom/api/status").get_json()["reading"]["percent"] == 85.0
+    for _ in range(100):
+        if not mon.scanning:
+            break
+        time.sleep(0.05)
+

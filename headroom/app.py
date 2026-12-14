@@ -79,6 +79,13 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
     @app.route("/api/status")
     def status():
         latest = store.latest_reading()
+        if monitor.last_reading is not None and monitor.last_reading_ts is not None:
+            if latest is None or monitor.last_reading_ts >= latest["ts"]:
+                latest = {
+                    "ts": monitor.last_reading_ts,
+                    "used": monitor.last_reading.used,
+                    "total": monitor.last_reading.total,
+                }
         payload = {
             "thresholds": {"warning": cfg.warning, "high": cfg.high,
                            "critical": cfg.critical},
@@ -147,6 +154,7 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
         # so another web page can't make your browser start scans.
         if request.headers.get("X-Headroom") != "1":
             return jsonify({"error": "missing X-Headroom header"}), 400
+        monitor.poll_once()
         if not cfg.scan_enabled:
             return jsonify({"error": "directory scanning is disabled"}), 409
         started = monitor.rescan()
