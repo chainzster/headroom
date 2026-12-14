@@ -22,39 +22,57 @@ class Monitor:
         self.cfg = cfg
         self.store = store
         self.last_error: Optional[str] = None
+        self.storage_error: Optional[str] = None
         self.last_reading: Optional[QuotaReading] = None
+        self.last_reading_ts: Optional[int] = None
         self.last_poll: Optional[int] = None
         self.scan_error: Optional[str] = None
         self.scanning = False
         self._stop = threading.Event()
+        self._poll_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._threads = []
 
     # -- quota --------------------------------------------------------------
 
     def poll_once(self) -> None:
-        self.last_poll = int(time.time())
-        try:
-            reading = read_quota(self.cfg.quota_command, self.cfg.filesystem)
-        except QuotaError as exc:
-            if str(exc) != self.last_error:
-                log.error("Quota read failed: %s", exc)
-            self.last_error = str(exc)
-            return
-        except Exception as exc:  # never let the worker die
-            log.exception("Unexpected error reading quota")
-            self.last_error = "Unexpected error: %s" % exc
-            return
-        if self.last_error:
-            log.info("Quota read recovered")
-        self.last_error = None
-        self.last_reading = reading
-        self.store.add_reading(reading.used, reading.total)
+        with self._poll_lock:
+            now = int(time.time())
+            self.last_poll = now
+            try:
+                reading = read_quota(self.cfg.quota_command, self.cfg.filesystem)
+            except QuotaError as exc:
+                if str(exc) != self.last_error:
+                    log.error("Quota read failed: %s", exc)
+                self.last_error = str(exc)
+                return
+            except Exception as exc:  # never let the worker die
+                log.exception("Unexpected error reading quota")
+                self.last_error = "Unexpected error: %s" % exc
+                return
+            if self.last_error:
+                log.info("Quota read recovered")
+            self.last_error = None
+            self.last_reading = reading
+            self.last_reading_ts = now
+            try:
+                self.store.add_reading(reading.used, reading.total, ts=now)
+            except Exception as exc:  # e.g. disk full; keep polling so we recover when space is freed
+                if str(exc) != self.storage_error:
+                    log.error("Could not save quota reading: %s", exc)
+                self.storage_error = str(exc)
+                return
+            if self.storage_error:
+                log.info("Quota storage recovered")
+            self.storage_error = None
 
     def _poll_loop(self) -> None:
         last_prune = 0.0
         while not self._stop.is_set():
-            self.poll_once()
+            try:
+                self.poll_once()
+            except Exception:  # never let the worker die
+                log.exception("Unexpected error in poll loop")
             if time.time() - last_prune > 86400:
                 try:
                     removed = self.store.prune(self.cfg.retention_days)
@@ -132,7 +150,11 @@ class Monitor:
 
     def _scan_loop(self) -> None:
         # Skip the start-up scan if a recent one exists (e.g. after a restart).
-        last = self.store.scan_info()
+        try:
+            last = self.store.scan_info()
+        except Exception:
+            log.exception("Could not read last scan info")
+            last = None
         wait = 60.0
         if last:
             wait = max(wait, last["ts"] + self.cfg.scan_interval - time.time())
@@ -165,6 +187,7 @@ class Monitor:
         return {
             "last_poll": self.last_poll,
             "error": self.last_error,
+            "storage_error": self.storage_error,
             "scan_error": self.scan_error,
             "scanning": self.scanning,
         }
