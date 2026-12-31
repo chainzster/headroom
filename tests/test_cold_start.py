@@ -238,19 +238,23 @@ def test_library_meta_does_not_read_payload_blobs(tmp_path):
               "entries": []},
         synced_at=1,
     )
+    store.close()
     raw = Path(store.path).read_bytes()
     assert b"x" * 1000 in raw
     cold = Store(store.path)
-    started = time.time()
-    meta = cold.library_meta()
-    elapsed = time.time() - started
-    assert meta["has_payloads"] is True
-    assert meta["payloads"] is None
-    assert meta["view"]["watch_version"] == model.WATCH_VERSION
-    assert elapsed < 0.5
-    state = cold.library_state()
-    assert state["payloads"]["blob"].startswith("x")
-    assert state["movies"][0]["id"] == 1
+    try:
+        started = time.time()
+        meta = cold.library_meta()
+        elapsed = time.time() - started
+        assert meta["has_payloads"] is True
+        assert meta["payloads"] is None
+        assert meta["view"]["watch_version"] == model.WATCH_VERSION
+        assert elapsed < 0.5
+        state = cold.library_state()
+        assert state["payloads"]["blob"].startswith("x")
+        assert state["movies"][0]["id"] == 1
+    finally:
+        cold.close()
 
 
 def test_old_library_state_blobs_migrate(tmp_path):

@@ -252,3 +252,44 @@ def test_activity_requires_auth_when_enabled(tmp_path):
         assert r_api.status_code == 401
     finally:
         store.close()
+
+
+def test_store_wal_pragmas_and_background_checkpoint(tmp_path):
+    import time
+
+    store = Store(tmp_path / "data" / "headroom.db")
+    try:
+        with store._connect() as db:
+            assert db.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
+            assert db.execute("PRAGMA journal_size_limit").fetchone()[0] == 16777216
+
+        # Multi-MB payload write + device creation should stay fast and not hold _lock for checkpointing.
+        big_payload = {"blob": "x" * (4 * 1024 * 1024)}
+        t0 = time.monotonic()
+        with patch.object(store, "_schedule_checkpoint", wraps=store._schedule_checkpoint) as sched:
+            store.save_library_state(payloads=big_payload)
+            dev = store.create_device("hash-1", "Test Browser", "pytest-agent", "127.0.0.1")
+            elapsed = time.monotonic() - t0
+            assert sched.call_count >= 1
+        assert dev["name"] == "Test Browser"
+        assert store.get_device_by_token_hash("hash-1") is not None
+        assert elapsed < 5.0
+
+        # Let background checkpoint thread run/finish if still active, then verify clean close.
+        t_ckpt = store._ckpt_thread
+        if t_ckpt is not None:
+            t_ckpt.join(timeout=5.0)
+            assert not t_ckpt.is_alive()
+
+        # Verify save_scan, replace_history, add_history, and replace_item_watch also trigger scheduling.
+        with patch.object(store, "_schedule_checkpoint") as sched:
+            store.save_scan(str(tmp_path), 100, [], 0.1)
+            store.replace_history([{"id": 1, "date": 100}])
+            store.add_history([{"id": 2, "date": 101}])
+            store.replace_item_watch({"movie-1": []})
+            assert sched.call_count == 4
+    finally:
+        store.close()
+    assert store._closed is True
+    assert store._ckpt_thread is None or not store._ckpt_thread.is_alive()
+

@@ -214,6 +214,12 @@ class Store:
         self._local = threading.local()
         self._conns = []
         self._conns_lock = threading.Lock()
+        self._closed = False
+        self._ckpt_lock = threading.Lock()
+        self._ckpt_running = False
+        self._ckpt_pending = False
+        self._ckpt_thread: Optional[threading.Thread] = None
+        self._write_count = 0
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -294,6 +300,12 @@ class Store:
             pass
 
     def close(self) -> None:
+        with self._ckpt_lock:
+            self._closed = True
+            self._ckpt_pending = False
+            ckpt_thread = self._ckpt_thread
+        if ckpt_thread is not None and ckpt_thread.is_alive():
+            ckpt_thread.join(timeout=2.0)
         with self._conns_lock:
             conns = list(self._conns)
             self._conns.clear()
@@ -303,6 +315,48 @@ class Store:
             except Exception:
                 pass
         self._local = threading.local()
+
+    def _schedule_checkpoint(self) -> None:
+        with self._ckpt_lock:
+            if self._closed:
+                return
+            if self._ckpt_running:
+                self._ckpt_pending = True
+                return
+            self._ckpt_running = True
+            self._ckpt_pending = False
+            thread = threading.Thread(
+                target=self._run_checkpoint_worker,
+                name="headroom-wal-ckpt",
+                daemon=True,
+            )
+            self._ckpt_thread = thread
+            thread.start()
+
+    def _run_checkpoint_worker(self) -> None:
+        while True:
+            conn = None
+            try:
+                conn = sqlite3.connect(str(self.path), timeout=5)
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("PRAGMA journal_size_limit=16777216")
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            with self._ckpt_lock:
+                if self._closed or not self._ckpt_pending:
+                    self._ckpt_running = False
+                    if threading.current_thread() is self._ckpt_thread:
+                        self._ckpt_thread = None
+                    return
+                self._ckpt_pending = False
 
     def _get_conn(self) -> sqlite3.Connection:
         db = getattr(self._local, "db", None)
@@ -314,6 +368,8 @@ class Store:
         if not mode or str(mode[0]).lower() != "wal":
             db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("PRAGMA journal_size_limit=16777216")
         self._local.db = db
         with self._conns_lock:
             self._conns.append(db)
@@ -322,10 +378,12 @@ class Store:
     @contextmanager
     def _connect(self):
         db = self._get_conn()
+        committed = False
         try:
             yield db
             if db.in_transaction:
                 db.commit()
+                committed = True
         except Exception:
             if db.in_transaction:
                 try:
@@ -333,6 +391,15 @@ class Store:
                 except Exception:
                     pass
             raise
+        if committed:
+            schedule = False
+            with self._ckpt_lock:
+                self._write_count += 1
+                if self._write_count >= 100:
+                    self._write_count = 0
+                    schedule = True
+            if schedule:
+                self._schedule_checkpoint()
 
     # -- readings -----------------------------------------------------------
 
@@ -743,12 +810,8 @@ class Store:
             db.commit()
             self._clear_library_cache()
 
-        if blob_updates.get("payloads") is not None:
-            try:
-                with self._connect() as db:
-                    db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.Error:
-                pass
+        if blob_updates or "view" in meta_updates:
+            self._schedule_checkpoint()
 
     def plex_meta(self, rating_key: str) -> Optional[Dict]:
         with self._connect() as db:
@@ -834,6 +897,7 @@ class Store:
                 "INSERT OR REPLACE INTO plex_history (row_id, ts, json) VALUES (?, ?, ?)",
                 ((_history_id(row), int(row.get("date") or 0), json.dumps(row)) for row in rows),
             )
+        self._schedule_checkpoint()
 
     def replace_jobs(self) -> Dict[str, Dict]:
         with self._connect() as db:
@@ -1003,6 +1067,7 @@ class Store:
                 "INSERT INTO item_watch (item_id, json) VALUES (?, ?)",
                 encoded,
             )
+        self._schedule_checkpoint()
 
     def item_history(self, rating_key: str) -> Optional[Dict]:
         with self._connect() as db:
@@ -1035,6 +1100,7 @@ class Store:
                 "INSERT OR REPLACE INTO plex_history (row_id, ts, json) VALUES (?, ?, ?)",
                 encoded,
             )
+        self._schedule_checkpoint()
 
     # -- directory scans ----------------------------------------------------
 
@@ -1073,6 +1139,7 @@ class Store:
                 "VALUES (1, ?, ?, ?, ?, ?)",
                 (int(time.time()), root, total, duration, scan_cache_version()),
             )
+        self._schedule_checkpoint()
 
     def scan_info(self) -> Optional[Dict]:
         with self._connect() as db:
