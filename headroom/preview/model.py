@@ -3176,10 +3176,15 @@ def page_data(state: str = "ready") -> Dict:
 
 def art_spec(entry_id: str) -> Optional[Dict]:
     view = _RUNTIME.get("view")
-    if view and view.get("entries") is not None and _RUNTIME.get("payloads") is None:
+    if view and view.get("entries") is not None:
         entries = view.get("entries") or []
+    elif _RUNTIME.get("live") and not _RUNTIME.get("payloads"):
+        return None
     else:
-        entries = build_library()["entries"]
+        try:
+            entries = build_library()["entries"]
+        except (KeyError, TypeError, ValueError):
+            return None
     for entry in entries:
         if entry["id"] == entry_id or any(s["id"] == entry_id for s in entry.get("seasons") or []):
             hue = user_hue(entry["title"]) % 360

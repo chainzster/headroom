@@ -491,3 +491,42 @@ def test_replace_public_status_strips_internal_blobs_and_overview_caps_entries(t
     entries = json.loads(m.group(1))
     assert len(entries) <= 20
 
+
+def test_missing_live_avatar_cleared_and_placeholder_svg_not_cached(tmp_path):
+    from headroom import library
+    from headroom import preview as preview_mod
+
+    app, cfg, _store, _mon = _make_app(tmp_path, auth=False, live=True)
+    avatars = tmp_path / "data" / "avatars"
+    avatars.mkdir(parents=True, exist_ok=True)
+    (avatars / "42.img").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    assert library.has_avatar(cfg, "42") is True
+    assert library.has_avatar(cfg, "4895688") is False
+
+    watchers = [
+        {"name": "Cached", "avatar": "/avatar/42"},
+        {"name": "Missing", "avatar": "/avatar/4895688"},
+    ]
+    with app.test_request_context("/headroom/"):
+        no_prefix = preview_mod._prefix_avatars(watchers, "")
+        assert no_prefix[0]["avatar"] == "/avatar/42"
+        assert no_prefix[1]["avatar"] == ""
+
+        prefixed = preview_mod._prefix_avatars(watchers, "/headroom")
+        assert prefixed[0]["avatar"] == "/headroom/avatar/42"
+        assert prefixed[1]["avatar"] == ""
+
+    client = app.test_client()
+    with patch("headroom.library.poster_bytes", return_value=None):
+        resp = client.get("/headroom/art/movie-99999")
+        assert resp.status_code == 200
+        assert "image/svg+xml" in resp.headers.get("Content-Type", "")
+        assert resp.headers.get("Cache-Control") == "private, no-cache"
+
+    with patch("headroom.library.poster_bytes", return_value=(b"\xff\xd8\xff\xe0img", "image/jpeg")):
+        resp = client.get("/headroom/art/movie-99999")
+        assert resp.status_code == 200
+        assert resp.headers.get("Cache-Control") == "private, max-age=2592000"
+
+

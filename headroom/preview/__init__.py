@@ -119,23 +119,28 @@ def _copy_entries(entries):
 
 
 def _prefix_avatars(watchers, prefix):
-    if not prefix or not watchers:
+    if not watchers:
         return watchers
+    cfg = _cfg()
+    live = library.source_of(cfg) == "live"
     out = []
     for w in watchers:
         if isinstance(w, dict):
             av = w.get("avatar") or ""
             if isinstance(av, str) and av.startswith("/avatar/"):
-                w = dict(w)
-                w["avatar"] = prefix + av
+                uid = av[len("/avatar/"):]
+                if live and not library.has_avatar(cfg, uid):
+                    w = dict(w)
+                    w["avatar"] = ""
+                elif prefix:
+                    w = dict(w)
+                    w["avatar"] = prefix + av
         out.append(w)
     return out
 
 
 def _prefix_entry_avatars(entries):
     prefix = (request.script_root or "").rstrip("/")
-    if not prefix:
-        return
     for entry in entries or []:
         if entry.get("watchers"):
             entry["watchers"] = _prefix_avatars(entry["watchers"], prefix)
@@ -1427,11 +1432,11 @@ def api_remove():
     return jsonify(result)
 
 
-def _cached_art(body, content_type):
+def _cached_art(body, content_type, max_age: int = 2592000):
     etag = '"%s"' % hashlib.sha1(body if isinstance(body, bytes) else body.encode("utf-8")).hexdigest()
     headers = {
         "Content-Type": content_type,
-        "Cache-Control": "private, max-age=2592000",
+        "Cache-Control": "private, no-cache" if max_age <= 0 else "private, max-age=%d" % int(max_age),
         "ETag": etag,
     }
     if request.headers.get("If-None-Match") == etag:
@@ -1477,7 +1482,7 @@ def art(entry_id):
     if spec is None:
         spec = {"title": "Poster", "year": "", "hue": 210, "variant": 0, "kind": "movie"}
     body = render_template("preview/poster.svg", **spec)
-    return _cached_art(body, "image/svg+xml")
+    return _cached_art(body, "image/svg+xml", max_age=0 if mode == "live" else 2592000)
 
 
 @bp.app_template_filter("size")

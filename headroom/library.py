@@ -2505,6 +2505,14 @@ def avatar_bytes(cfg, user_id: str):
     return body, kind
 
 
+def has_avatar(cfg, user_id: str) -> bool:
+    path = _safe_avatar_path(cfg.data_dir, user_id)
+    try:
+        return bool(path and os.path.isfile(path) and os.path.getsize(path) > 0)
+    except OSError:
+        return False
+
+
 def _load_users(cfg, tautulli) -> List[Dict]:
     path = localdb.detect_tautulli(cfg.tautulli_db_path)
     if path:
@@ -2896,12 +2904,12 @@ def _poster_fetches(cfg: Config, index: Dict[str, Any], entry_id: str):
             show_id = int(bits[1])
             season_number = int(bits[2])
     if thumb:
-        fetches.append(lambda thumb=thumb: Tautulli(cfg.tautulli_url, cfg.tautulli_api_key).poster(thumb))
+        fetches.append(lambda thumb=thumb: Tautulli(cfg.tautulli_url, cfg.tautulli_api_key, timeout=8).poster(thumb))
     if entry_id.startswith("plex-"):
         movie = (index.get("plex_movies") or {}).get(entry_id)
         if movie and not thumb and movie.get("thumb"):
             fetches.append(lambda movie=movie: Tautulli(
-                cfg.tautulli_url, cfg.tautulli_api_key).poster(movie["thumb"]))
+                cfg.tautulli_url, cfg.tautulli_api_key, timeout=8).poster(movie["thumb"]))
         return fetches
     if entry_id.startswith("movie-") and entry_id[6:].isdigit():
         movie = (index.get("movies") or {}).get(int(entry_id[6:]))
@@ -2924,7 +2932,7 @@ def _poster_fetches(cfg: Config, index: Dict[str, Any], entry_id: str):
             show_thumb = (index.get("thumbs") or {}).get("show-%s" % show_id)
             if show_thumb and show_thumb != thumb:
                 fetches.append(lambda show_thumb=show_thumb: Tautulli(
-                    cfg.tautulli_url, cfg.tautulli_api_key).poster(show_thumb))
+                    cfg.tautulli_url, cfg.tautulli_api_key, timeout=8).poster(show_thumb))
             fetches.extend(_manager_fetches(cfg, "sonarr", show, None))
     return fetches
 
@@ -2939,9 +2947,9 @@ def _manager_fetches(cfg: Config, manager: str, item: Dict, season: Optional[Dic
         if not filename:
             return fetches
     if manager == "radarr":
-        client = Radarr(cfg.radarr_url, cfg.radarr_api_key)
+        client = Radarr(cfg.radarr_url, cfg.radarr_api_key, timeout=8)
     else:
-        client = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
+        client = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key, timeout=8)
     fetches.append(lambda client=client, item_id=item_id, filename=filename: client.poster(item_id, filename))
     cover_url = str(image.get("url") or "")
     remote = str(image.get("remoteUrl") or "")
@@ -2971,8 +2979,8 @@ def _fetch_cover_url(cfg: Config, manager: str, url: str) -> Tuple[bytes, str]:
         if len(bits) == 2 and bits[0].isdigit():
             filename = os.path.basename(bits[1])
             if manager == "radarr":
-                return Radarr(cfg.radarr_url, cfg.radarr_api_key).poster(int(bits[0]), filename)
-            return Sonarr(cfg.sonarr_url, cfg.sonarr_api_key).poster(int(bits[0]), filename)
+                return Radarr(cfg.radarr_url, cfg.radarr_api_key, timeout=8).poster(int(bits[0]), filename)
+            return Sonarr(cfg.sonarr_url, cfg.sonarr_api_key, timeout=8).poster(int(bits[0]), filename)
     if parts.scheme in ("http", "https"):
         return _fetch_remote(url)
     raise ValueError("poster url is not usable")
@@ -3020,7 +3028,7 @@ def _fetch_remote(url: str) -> Tuple[bytes, str]:
     if not _is_public_host(parts.hostname or ""):
         raise ValueError("remote poster host is not allowed")
     return servarr.request_bytes(
-        "Poster", url, timeout=20,
+        "Poster", url, timeout=8,
         max_bytes=POSTER_MAX_BYTES + 1,
         allow_redirects=False,
     )
