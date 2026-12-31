@@ -63,7 +63,7 @@
           <span class="row-chevron-wrap">{{ icon('chevron', 'row-chevron') }}</span>
           <span class="art">{{ poster('show' if item.media == 'tv' else 'movie', item.poster_url) }}</span>
           <span class="item-text">
-            <span class="item-title">{{ item.title }}{% if item.year %} ({{ item.year }}){% endif %}</span>
+            <span class="item-title">{{ item.title }}{% if item.year and not (item.title or '').rstrip().endswith('(' ~ item.year ~ ')') %} ({{ item.year }}){% endif %}</span>
             <span class="item-meta">
               <span class="type-icon" title="{{ 'TV Show' if item.media == 'tv' else 'Movie' }}">{{ icon('season' if item.media == 'tv' else 'movie') }}<span class="sr-only">{{ 'TV Show' if item.media == 'tv' else 'Movie' }}</span></span>{% if item.app %} · {{ item.app }}{% endif %}
               {% if item.warning_kind == 'choose_movie' %}
@@ -98,7 +98,7 @@
             <div class="fix-show-card" data-show-confirm>
               {% if best.poster %}<img class="fix-cand-poster" width="40" height="60" src="{{ best.poster }}" alt="" loading="lazy">{% endif %}
               <div class="fix-cand-info">
-                <strong class="fix-cand-title">{{ best.title }}{% if best.year %} ({{ best.year }}){% endif %}</strong>
+                <strong class="fix-cand-title">{{ best.title }}{% if best.year and not (best.title or '').rstrip().endswith('(' ~ best.year ~ ')') %} ({{ best.year }}){% endif %}</strong>
                 {% if best.network %}<span class="fix-cand-meta">{{ best.network }}</span>{% endif %}
               </div>
               <div class="fix-show-actions">
@@ -115,7 +115,7 @@
               <li class="fix-cand">
                 {% if cand.poster %}<img class="fix-cand-poster" width="40" height="60" src="{{ cand.poster }}" alt="" loading="lazy">{% endif %}
                 <div class="fix-cand-info">
-                  <strong class="fix-cand-title">{{ cand.title }}{% if cand.year %} ({{ cand.year }}){% endif %}</strong>
+                  <strong class="fix-cand-title">{{ cand.title }}{% if cand.year and not (cand.title or '').rstrip().endswith('(' ~ cand.year ~ ')') %} ({{ cand.year }}){% endif %}</strong>
                   {% if cand.overview %}<span class="fix-cand-meta">{{ cand.overview }}</span>{% endif %}
                 </div>
                 <button type="button" class="btn btn-small" data-pick-match data-id="{{ item.id }}" data-tmdb="{{ cand.tmdb_id }}" data-title="{{ cand.title }}" data-year="{{ cand.year or 0 }}">Choose</button>
@@ -155,7 +155,7 @@
             <span class="row-chevron-wrap">{{ icon('chevron', 'row-chevron') }}</span>
             <span class="art">{{ poster('show' if item.media == 'tv' else 'movie', item.poster_url) }}</span>
             <span class="item-text">
-              <span class="item-title">{{ item.title }}{% if item.year %} ({{ item.year }}){% endif %}</span>
+              <span class="item-title">{{ item.title }}{% if item.year and not (item.title or '').rstrip().endswith('(' ~ item.year ~ ')') %} ({{ item.year }}){% endif %}</span>
               <span class="item-meta">No match found · {{ item.bytes|size }}</span>
             </span>
           </button>
@@ -191,7 +191,7 @@
     {% for item in library_fixes.ignored or [] %}
     <li class="row fix-ignored-row" data-ignored-id="{{ item.id }}">
       <span class="row-text">
-        <span class="row-title">{{ item.title }}{% if item.year %} ({{ item.year }}){% endif %}</span>
+        <span class="row-title">{{ item.title }}{% if item.year and not (item.title or '').rstrip().endswith('(' ~ item.year ~ ')') %} ({{ item.year }}){% endif %}</span>
         <span class="row-sub">{{ item.group_label or '' }}{% if item.path %} · {{ item.path }}{% endif %}</span>
       </span>
       <button type="button" class="btn btn-small btn-quiet" data-fix-unignore="{{ item.id }}">Un-ignore</button>

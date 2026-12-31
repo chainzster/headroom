@@ -568,4 +568,282 @@ def test_save_library_state_partial_updates_preserve_untouched_blobs(tmp_path):
         store.close()
 
 
+def test_with_tv_files_preserves_section_guids_and_plex_paths(tmp_path):
+    from headroom import library
+
+    tv_root = tmp_path / "TV"
+    show_dir = tv_root / "Ted Lasso"
+    show_dir.mkdir(parents=True)
+    ep1 = show_dir / "Ted.Lasso.S01E01.mkv"
+    ep2 = show_dir / "Ted.Lasso.S01E02.mkv"
+    ep1.write_bytes(b"ep1")
+    ep2.write_bytes(b"ep2")
+
+    payloads = {
+        "tv_files.json": {
+            "roots": [str(tv_root)],
+            "plex_paths": [str(ep1)],
+            "shows": [
+                {
+                    "folder": str(show_dir),
+                    "title": "Ted Lasso",
+                    "year": 2020,
+                    "rating_key": "274107",
+                    "in_plex": True,
+                    "section_id": "2",
+                    "guids": ["tvdb://383203"],
+                    "guid": "plex://show/abc",
+                    "files": [
+                        {"path": str(ep1), "bytes": 3},
+                        {"path": str(ep2), "bytes": 3},
+                    ],
+                }
+            ],
+            "files": [
+                {"path": str(ep1), "bytes": 3, "folder": str(show_dir)},
+                {"path": str(ep2), "bytes": 3, "folder": str(show_dir)},
+            ],
+            "duplicates": [],
+        },
+        "sonarr_series.json": [],
+        "movie_copies.json": [],
+    }
+    out = library._with_tv_files(payloads)
+    tv = out["tv_files.json"]
+    assert tv["plex_paths"] == [str(ep1)]
+    assert str(ep2) not in tv["plex_paths"]
+    assert len(tv["shows"]) == 1
+    show = tv["shows"][0]
+    assert show["section_id"] == "2"
+    assert show["guids"] == ["tvdb://383203"]
+    assert show["guid"] == "plex://show/abc"
+
+
+def test_tv_section_fallback_and_episode_titles_and_strip_year(tmp_path):
+    assert fixes._tv_section({
+        "tv_files.json": {"shows": [{"section_id": ""}]},
+        "get_libraries.json": {"response": {"data": [
+            {"section_id": "1", "section_type": "movie"},
+            {"section_id": "2", "section_type": "show"},
+        ]}},
+    }) == "2"
+    assert fixes._tv_section({
+        "tv_files.json": {"shows": [{"section_id": ""}]},
+        "get_libraries.json": [{"section_id": "9", "section_type": "2"}],
+    }) == "9"
+
+    assert fixes._strip_trailing_year("Solar System (2024)", 2024) == "Solar System"
+    assert fixes._strip_trailing_year("Solar System (2019)", 2024) == "Solar System (2019)"
+    assert fixes._strip_trailing_year("(2024)", 2024) == "(2024)"
+
+    bbc_dir = tmp_path / "TV" / "BBC"
+    sp_dir = tmp_path / "TV" / "South Park" / "Season 27"
+    bbc_dir.mkdir(parents=True)
+    sp_dir.mkdir(parents=True)
+    snail = bbc_dir / "The.Snail.and.the.Whale.2019.720p.WEB.H264-BaNHaMMER.mkv"
+    sp_ep = sp_dir / "South Park S27E06 Twisted Christian.mkv"
+    snail.write_bytes(b"snail")
+    sp_ep.write_bytes(b"sp")
+
+    payloads = {
+        "radarr_movies.json": [],
+        "plex_catalog.json": [],
+        "plex_movies.json": [],
+        "movie_copies.json": [],
+        "_torrents": [],
+        "get_libraries.json": {"response": {"data": [{"section_id": "2", "section_type": "show"}]}},
+        "sonarr_series.json": [{"id": 542, "title": "South Park", "year": 1997}],
+        "sonarr_files.json": [],
+        "sonarr_episodes.json": {"542": []},
+        "tv_files.json": {
+            "roots": [str(tmp_path / "TV")],
+            "plex_paths": [],
+            "shows": [
+                {"folder": str(bbc_dir), "title": "BBC", "year": 0, "section_id": "", "managed": False, "files": [{"path": str(snail)}]},
+                {"folder": str(tmp_path / "TV" / "South Park"), "title": "South Park", "year": 1997, "section_id": "", "managed": True, "series_id": 542, "files": [{"path": str(sp_ep)}]},
+            ],
+            "files": [
+                {"path": str(snail), "folder": str(bbc_dir), "season": None, "episode": None},
+                {"path": str(sp_ep), "folder": str(tmp_path / "TV" / "South Park"), "season": 27, "episode": 6},
+            ],
+        },
+    }
+    found = fixes.detect(payloads)
+    groups = {g["key"]: g["items"] for g in found["groups"]}
+    mp_items = {it["path"]: it for it in groups["missing_plex"]}
+    assert mp_items[str(snail)]["section_id"] == "2"
+    assert mp_items[str(snail)]["show_title"] == "BBC"
+    assert mp_items[str(snail)]["title"].startswith("BBC · The Snail and the Whale")
+    mr_items = {it["path"]: it for it in groups["missing_radarr"]}
+    assert mr_items[str(sp_ep)]["section_id"] == "2"
+    assert mr_items[str(sp_ep)]["show_title"] == "South Park"
+    assert mr_items[str(sp_ep)]["title"] == "South Park · S27E06"
+
+
+def test_tv_candidate_ranking_and_cache_rerank(tmp_path):
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        sonarr_url="http://sonarr.local",
+        sonarr_api_key="s",
+    )
+    raw = [
+        {"tvdbId": 100, "title": "Solar System (2019)", "year": 2019, "network": "YouTube"},
+        {"tvdbId": 200, "title": "Solar System (2024)", "year": 2024, "network": "BBC Two"},
+    ]
+    with patch("headroom.fixes.Sonarr.lookup", return_value=raw):
+        res = fixes.lookup_candidates(cfg, {
+            "media": "tv",
+            "title": "Solar System (2024)",
+            "year": 2024,
+            "path": "/tv/Solar.System.2024.S01",
+        })
+    assert res["candidates"][0]["tvdb_id"] == "200"
+    assert res["candidates"][0]["title"] == "Solar System"
+    assert res["candidates"][1]["title"] == "Solar System"
+    assert res["candidates"][1]["year"] == 2019
+
+    store = Store(cfg.db_path)
+    try:
+        store.save_fix_lookup_cache({
+            "fix-solar": {
+                "ts": int(time.time()),
+                "media": "tv",
+                "candidates": [
+                    {"tvdb_id": "100", "title": "Solar System (2019)", "year": 2019, "network": "YouTube"},
+                    {"tvdb_id": "200", "title": "Solar System (2024)", "year": 2024, "network": "BBC Two"},
+                ],
+            }
+        })
+        found = {
+            "groups": [{
+                "key": "not_in_radarr",
+                "items": [{
+                    "id": "fix-solar",
+                    "media": "tv",
+                    "title": "Solar System (2024)",
+                    "year": 2024,
+                    "path": "/tv/Solar.System.2024.S01",
+                    "warning": "Matched by title only. Check this is the right show.",
+                    "selectable": False,
+                }],
+            }],
+        }
+        enriched = fixes.enrich_warnings(cfg, store, found)
+        cands = enriched["groups"][0]["items"][0]["candidates"]
+        assert cands[0]["tvdb_id"] == "200"
+        assert cands[0]["title"] == "Solar System"
+    finally:
+        store.close()
+
+
+def test_plex_section_has_file_empty_title_fallback(monkeypatch):
+    import io
+    import urllib.parse
+    import urllib.request
+    from headroom import plex
+
+    class Resp(io.BytesIO):
+        def __init__(self, body: bytes):
+            super().__init__(body)
+            self.headers = {"Content-Type": "text/xml"}
+            self.status = 200
+
+    seen_queries = []
+
+    def movie_urlopen(req, timeout=None):
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        seen_queries.append(q)
+        if q.get("title"):
+            return Resp(b'<MediaContainer size="0" viewGroup="movie"/>')
+        return Resp(b'<MediaContainer size="1"><Video type="movie"><Media><Part file="/movies/HP/hp.mp4"/></Media></Video></MediaContainer>')
+
+    monkeypatch.setattr(urllib.request, "urlopen", movie_urlopen)
+    assert plex.section_has_file("http://plex.local", "tok", "1", "/movies/HP/hp.mp4", "Sorcerers Stone") is True
+    assert any(not q for q in seen_queries)
+
+    seen_queries.clear()
+
+    def show_urlopen(req, timeout=None):
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        seen_queries.append(q)
+        if q.get("title"):
+            return Resp(b'<MediaContainer size="0" viewGroup="show"/>')
+        if q.get("type") == ["4"]:
+            return Resp(b'<MediaContainer size="1"><Video type="episode"><Media><Part file="/tv/Show/ep.mkv"/></Media></Video></MediaContainer>')
+        raise AssertionError(q)
+
+    monkeypatch.setattr(urllib.request, "urlopen", show_urlopen)
+    assert plex.section_has_file("http://plex.local", "tok", "2", "/tv/Show/ep.mkv", "UK Title") is True
+    assert any(q.get("sort") == ["addedAt:desc"] for q in seen_queries)
+
+
+def test_add_series_sets_existing_path_and_apply_tv_polls_rescan(tmp_path, monkeypatch):
+    root = tmp_path / "TV"
+    show_dir = root / "Cesar Millan - Better Human Better Dog"
+    show_dir.mkdir(parents=True)
+    added_bodies = []
+
+    class FakeSonarr:
+        def __init__(self, *a, **k):
+            pass
+
+        def lookup(self, term):
+            return [{"title": "Cesar Millan: Better Human Better Dog", "tvdbId": 407488}]
+
+        def series(self):
+            return []
+
+        def language_profiles(self):
+            return [{"id": 1, "name": "English"}]
+
+        def quality_profiles(self):
+            return [{"id": 1, "name": "Any"}]
+
+        def root_folders(self):
+            return [{"path": str(root)}]
+
+        def add_series(self, body):
+            added_bodies.append(dict(body))
+            return {"id": 631}
+
+        def rescan(self, series_id):
+            assert series_id == 631
+
+        def episode_files(self, series_id):
+            return [{"id": 1, "path": str(show_dir / "ep1.mkv")}]
+
+    monkeypatch.setattr(fixes, "Sonarr", FakeSonarr)
+    monkeypatch.setattr(fixes, "_scan_plex", lambda *a, **k: None)
+    cfg = Config(sonarr_url="http://sonarr.local", sonarr_api_key="s")
+    res = fixes.apply_fix(cfg, None, {
+        "id": "fix-cm",
+        "group": "not_in_radarr",
+        "media": "tv",
+        "title": "Cesar Millan: Better Human Better Dog",
+        "tvdb_id": "407488",
+        "folder": str(show_dir),
+        "path": str(show_dir),
+    })
+    assert res["status"] == "Fixed"
+    assert res["detail"] == "Sonarr has the files."
+    assert added_bodies[0]["rootFolderPath"] == str(root)
+    assert added_bodies[0]["path"] == str(show_dir)
+
+
+def test_fixes_frontend_year_dedupe_checkbox_and_logout_poll_stop():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "headroom/static/preview/preview.js").read_text(encoding="utf-8")
+    tpl = (root / "headroom/templates/preview/fixes.html").read_text(encoding="utf-8")
+    assert "function formatTitleYear(title, year)" in js
+    assert 'var rowMain = $(".item-row", row) || $(".item-head", row)' in js
+    sign_out_idx = js.index('event.target.closest("[data-sign-out]")')
+    sign_out_block = js[sign_out_idx:sign_out_idx + 700]
+    assert "swapPollStopped = true;" in sign_out_block
+    assert "clearTimeout(swapPollTimer);" in sign_out_block
+    assert "swapPollStopped = false;" in sign_out_block
+    assert "endswith('(' ~ " in tpl
+
+
 

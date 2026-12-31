@@ -1986,18 +1986,27 @@ def _with_tv_files(payloads: Dict[str, Any]) -> Dict[str, Any]:
     roots = inventory.get("roots") or []
     if not roots:
         return payloads
+    prior_plex_paths = {match.norm_path(p) for p in (inventory.get("plex_paths") or []) if p}
     series = payloads.get("sonarr_series.json") or []
     shows = []
     for row in inventory.get("shows") or []:
         if row.get("rating_key") or row.get("in_plex"):
+            row_paths = [item.get("path") for item in row.get("files") or [] if item.get("path")]
+            plex_files = [p for p in row_paths if match.norm_path(p) in prior_plex_paths] if prior_plex_paths else row_paths
             shows.append({
                 "rating_key": row.get("rating_key") or "",
                 "title": row.get("title") or "",
                 "year": row.get("year") or 0,
-                "files": [item.get("path") for item in row.get("files") or []],
+                "files": plex_files,
                 "path": row.get("folder") or "",
+                "guids": list(row.get("guids") or []),
+                "guid": row.get("guid") or "",
+                "section_id": str(row.get("section_id") or ""),
             })
-    payloads["tv_files.json"] = tvfiles.walk(roots, series, shows, None)
+    walked = tvfiles.walk(roots, series, shows, None)
+    if prior_plex_paths:
+        walked["plex_paths"] = sorted(prior_plex_paths)
+    payloads["tv_files.json"] = walked
     payloads["movie_copies.json"] = _with_tv_copies(payloads.get("movie_copies.json"), payloads["tv_files.json"])
     return payloads
 

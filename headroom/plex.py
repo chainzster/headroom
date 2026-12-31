@@ -98,8 +98,24 @@ def section_has_file(base_url: str, token: str, section_id: str, path: str, titl
         root = fetch(section_url, {"title": title} if title else {})
         if contains(root):
             return True
+        children = list(root)
+        if title and not children:
+            view_group = str(root.attrib.get("viewGroup") or "").lower()
+            if view_group == "show":
+                recent = fetch(section_url, {
+                    "type": "4",
+                    "sort": "addedAt:desc",
+                    "X-Plex-Container-Start": "0",
+                    "X-Plex-Container-Size": "200",
+                })
+                if contains(recent):
+                    return True
+            else:
+                if contains(fetch(section_url)):
+                    return True
+            return False
         # A TV section lists shows, which do not contain episode file paths.
-        shows = [el for el in root if el.tag == "Directory" and el.attrib.get("type") == "show"]
+        shows = [el for el in children if el.tag == "Directory" and el.attrib.get("type") == "show"]
         if shows:
             if not title:
                 return contains(fetch(section_url, {"type": "4"}))

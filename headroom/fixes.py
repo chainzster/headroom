@@ -598,9 +598,10 @@ def _detect_tv(payloads, mappings, items, seen, torrents) -> None:
             if (claims_files and not has_tracked) or (bool(episode_cache) and str(sid) not in episode_cache):
                 meta_missing = True
         if series_row and not meta_missing and path not in sonarr_paths:
+            base_title = show.get("title") or series_row.get("title") or os.path.basename(folder)
             row = _row(
                 "missing_radarr", path, _size(path),
-                show.get("title") or series_row.get("title"),
+                _tv_episode_title(base_title, item, path),
                 show.get("year") or series_row.get("year"),
                 "The episode file is on disk, and Sonarr does not track it.",
                 "Import the file into Sonarr.",
@@ -610,12 +611,14 @@ def _detect_tv(payloads, mappings, items, seen, torrents) -> None:
             row["media"] = "tv"
             row["app"] = "Sonarr"
             row["series_id"] = series_row.get("id")
+            row["show_title"] = _strip_trailing_year(base_title, row.get("year"))
             add(row)
             continue
         if path not in plex_paths:
+            base_title = show.get("title") or os.path.basename(folder)
             row = _row(
                 "missing_plex", path, _size(path),
-                show.get("title") or os.path.basename(folder),
+                _tv_episode_title(base_title, item, path),
                 show.get("year"),
                 "The episode file is on disk, and Plex has no item for it.",
                 "Scan %s in Plex." % _folder_label(path),
@@ -624,9 +627,40 @@ def _detect_tv(payloads, mappings, items, seen, torrents) -> None:
             )
             row["media"] = "tv"
             row["app"] = "Plex"
+            row["show_title"] = _strip_trailing_year(base_title, row.get("year"))
             if series_row:
                 row["series_id"] = series_row.get("id")
             add(row)
+
+
+def _strip_trailing_year(title: str, year: Any) -> str:
+    text = str(title or "").strip()
+    try:
+        yr = int(year or 0)
+    except (TypeError, ValueError):
+        yr = 0
+    if yr > 0 and text:
+        stripped = re.sub(r"\s*\(%d\)\s*$" % yr, "", text).strip()
+        if stripped:
+            return stripped
+    return text
+
+
+def _tv_episode_title(base_title: str, item: Dict[str, Any], path: str) -> str:
+    base = _strip_trailing_year(base_title or os.path.basename(os.path.dirname(path)), item.get("year"))
+    if item.get("season") is not None and item.get("episode") is not None:
+        return "%s · S%02dE%02d" % (base, int(item["season"]), int(item["episode"]))
+    stem = os.path.splitext(os.path.basename(path))[0]
+    clean_stem, _ = clean_lookup_term(stem)
+    if clean_stem:
+        norm_base = match.norm_title(base)
+        norm_stem = match.norm_title(clean_stem)
+        if norm_base and (norm_stem == norm_base or norm_stem.startswith(norm_base + " ")):
+            return clean_stem
+        if base:
+            return "%s · %s" % (base, clean_stem)
+        return clean_stem
+    return base
 
 
 def _tvdb_id(show) -> str:
@@ -646,6 +680,16 @@ def _tv_section(payloads) -> str:
     for show in inventory.get("shows") or []:
         if show.get("section_id"):
             return str(show.get("section_id"))
+    libs = payloads.get("get_libraries.json")
+    if isinstance(libs, dict):
+        libs = ((libs.get("response") or {}).get("data")) or []
+    for lib in libs or []:
+        if not isinstance(lib, dict):
+            continue
+        sec_type = str(lib.get("section_type") or "").lower()
+        sec_id = lib.get("section_id")
+        if sec_type in ("show", "2") and sec_id:
+            return str(sec_id)
     return ""
 
 
@@ -664,7 +708,19 @@ def _apply_tv(cfg, item, path) -> Dict[str, Any]:
         sonarr.rescan(series_id)
         if item.get("section_id"):
             _scan_plex(cfg, item.get("section_id"), folder)
-        return _result(item, "Needs attention", "Sonarr rescan requested. The next sync checks that Sonarr sees the files.")
+        deadline = time.monotonic() + float(IMPORT_WAIT_SECONDS)
+        while True:
+            try:
+                ep_files = sonarr.episode_files(series_id) or []
+                if ep_files:
+                    return _result(item, "Fixed", "Sonarr has the files.")
+            except Exception:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(float(IMPORT_POLL_SECONDS), remaining))
+        return _result(item, "Needs attention", "Sonarr rescan requested. The next sync checks that Sonarr sees the files.", pending=True)
     return _result(item, "Failed", "Unknown fix.")
 
 
@@ -756,7 +812,12 @@ def _add_series(cfg, item) -> int:
     body.pop("id", None)
     body["tvdbId"] = int(tvdb_found) if tvdb_found.isdigit() else lookup.get("tvdbId")
     body["qualityProfileId"] = _sonarr_profile(sonarr, all_series)
-    body["rootFolderPath"] = _sonarr_root(cfg, sonarr, all_series, item.get("folder") or item.get("path") or "")
+    root = _sonarr_root(cfg, sonarr, all_series, item.get("folder") or item.get("path") or "")
+    body["rootFolderPath"] = root
+    folder = match.norm_path(item.get("folder") or item.get("path") or "")
+    root_norm = match.norm_path(root)
+    if folder and root_norm and os.path.isdir(folder) and folder != root_norm and folder.startswith(root_norm + os.sep):
+        body["path"] = folder
     body["seasonFolder"] = True
     body["monitored"] = False
     body["seriesType"] = body.get("seriesType") or "standard"
@@ -1078,7 +1139,7 @@ def _fix_missing_plex(cfg, item, path: str, folder: str) -> Dict[str, Any]:
     url, token = plex_access(cfg)
     if url and token and section_id:
         deadline = time.monotonic() + float(PLEX_SCAN_WAIT_SECONDS)
-        title = str(item.get("title") or "")
+        title = str(item.get("show_title") or item.get("title") or "")
         delay = float(PLEX_SCAN_POLL_SECONDS)
         while True:
             seen = plex.section_has_file(url, token, str(section_id), path, title=title)
@@ -1098,11 +1159,13 @@ def _row(group, path, size, title, year, problem, action, torrents, warning="",
          ambiguous=False, section_id="", rating_key="", guids=None, radarr_id=None,
          tmdb_id=None, dest="") -> Dict[str, Any]:
     path = match.norm_path(path)
+    yr = int(year or 0) if str(year or "").isdigit() or isinstance(year, int) else 0
+    clean_title = _strip_trailing_year(title or os.path.basename(path), yr)
     return {
         "id": "fix-%s-%s" % (group, hashlib.sha1(path.encode("utf-8")).hexdigest()[:16]),
         "group": group,
-        "title": title or os.path.basename(path),
-        "year": int(year or 0) if str(year or "").isdigit() or isinstance(year, int) else 0,
+        "title": clean_title or os.path.basename(path),
+        "year": yr,
         "path": path,
         "path_label": middle_path(path),
         "bytes": int(size or 0),
@@ -1362,6 +1425,53 @@ def _confident_movie_match(cleaned_title: str, year: int, candidates: List[Dict[
     return None
 
 
+def _rank_tv_candidates(cleaned_title: str, year: int, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    want = match.norm_title(cleaned_title)
+    try:
+        want_year = int(year or 0)
+    except (TypeError, ValueError):
+        want_year = 0
+    ranked = []
+    for idx, raw_cand in enumerate(candidates or []):
+        cand = dict(raw_cand)
+        cy = 0
+        try:
+            cy = int(cand.get("year") or 0)
+        except (TypeError, ValueError):
+            cy = 0
+        cand["year"] = cy
+        cand["title"] = _strip_trailing_year(cand.get("title") or "", cy)
+        norm_title = match.norm_title(cand["title"])
+        exact_title = bool(want and norm_title == want)
+        if exact_title and want_year and cy == want_year:
+            tier = 0
+        elif exact_title and want_year and cy and abs(cy - want_year) <= 1:
+            tier = 1
+        elif exact_title:
+            tier = 2
+        elif want_year and cy == want_year:
+            tier = 3
+        else:
+            tier = 4
+        ranked.append((tier, idx, cand))
+    ranked.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in ranked]
+
+
+def _normalize_candidate_titles(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for raw_cand in candidates or []:
+        cand = dict(raw_cand)
+        try:
+            cy = int(cand.get("year") or 0)
+        except (TypeError, ValueError):
+            cy = 0
+        cand["year"] = cy
+        cand["title"] = _strip_trailing_year(cand.get("title") or "", cy)
+        out.append(cand)
+    return out
+
+
 def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixture: bool = False) -> Dict[str, Any]:
     """Look up Radarr movie or Sonarr series candidates for a warned Library fixes item."""
     is_tv = item.get("media") == "tv"
@@ -1377,6 +1487,7 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
             q_low = query.lower()
             if not cands and "rots" not in q_low and "kifo" not in q_low:
                 cands = [{"tmdb_id": "1895", "title": query.strip().title(), "year": yr or 2005, "poster": "", "overview": ""}]
+        cands = _rank_tv_candidates(cleaned, yr, cands) if is_tv else _normalize_candidate_titles(cands)
         confident = None if is_tv else _confident_movie_match(cleaned, yr, cands)
         return {"query": term, "media": "tv" if is_tv else "movie", "candidates": cands[:6], "confident": confident}
 
@@ -1384,18 +1495,20 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
         sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
         raw = sonarr.lookup(term) if term else []
         cands = []
-        for row in raw[:8]:
+        for row in raw[:12]:
             tvdb_id = row.get("tvdbId")
             if not tvdb_id:
                 continue
+            row_year = int(row.get("year") or 0)
             cands.append({
                 "tvdb_id": str(tvdb_id),
-                "title": str(row.get("title") or ""),
-                "year": int(row.get("year") or 0),
+                "title": _strip_trailing_year(str(row.get("title") or ""), row_year),
+                "year": row_year,
                 "network": str(row.get("network") or ""),
                 "poster": _poster_from_images(row.get("images")),
                 "overview": str(row.get("overview") or "")[:180],
             })
+        cands = _rank_tv_candidates(cleaned, yr, cands)
         return {"query": term, "media": "tv", "candidates": cands[:6], "confident": None}
 
     radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
@@ -1407,10 +1520,11 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
         tmdb_id = row.get("tmdbId")
         if not tmdb_id:
             continue
+        row_year = int(row.get("year") or 0)
         cands.append({
             "tmdb_id": str(tmdb_id),
-            "title": str(row.get("title") or ""),
-            "year": int(row.get("year") or 0),
+            "title": _strip_trailing_year(str(row.get("title") or ""), row_year),
+            "year": row_year,
             "poster": _poster_from_images(row.get("images")),
             "overview": str(row.get("overview") or "")[:180],
         })
@@ -1449,7 +1563,18 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
             else:
                 continue
             cands = list(res.get("candidates") or [])
+            if item.get("media") == "tv":
+                cleaned, yr = clean_lookup_term(
+                    item.get("title") or "",
+                    int(item.get("year") or 0),
+                    str(item.get("path") or ""),
+                )
+                cands = _rank_tv_candidates(cleaned, yr, cands)
+            else:
+                cands = _normalize_candidate_titles(cands)
             confident = res.get("confident")
+            if confident and isinstance(confident, dict):
+                confident = _normalize_candidate_titles([confident])[0]
             if item.get("media") != "tv" and "no TMDb id" in warning:
                 if confident and confident.get("tmdb_id"):
                     item["tmdb_id"] = str(confident["tmdb_id"])

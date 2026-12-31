@@ -3150,6 +3150,15 @@
       });
     }
 
+    function formatTitleYear(title, year) {
+      var t = String(title || "").trim();
+      var y = year ? String(year).trim() : "";
+      if (!y || y === "0") return t;
+      var suffix = "(" + y + ")";
+      if (t.endsWith(suffix)) return t;
+      return t + " " + suffix;
+    }
+
     // Candidate picker & match confirmation
     function renderCandidates(picker, data) {
       var itemId = picker.getAttribute("data-id");
@@ -3165,7 +3174,7 @@
         picker.innerHTML =
           '<div class="fix-show-card" data-show-confirm>' +
           (best.poster ? '<img class="fix-cand-poster" width="40" height="60" src="' + escapeHtml(best.poster) + '" alt="" loading="lazy">' : '') +
-          '<div class="fix-cand-info"><strong class="fix-cand-title">' + escapeHtml(best.title) + (best.year ? ' (' + escapeHtml(String(best.year)) + ')' : '') + '</strong>' +
+          '<div class="fix-cand-info"><strong class="fix-cand-title">' + escapeHtml(formatTitleYear(best.title, best.year)) + '</strong>' +
           (best.network ? '<span class="fix-cand-meta">' + escapeHtml(best.network) + '</span>' : '') + '</div>' +
           '<div class="fix-show-actions">' +
           '<button type="button" class="btn btn-small btn-primary" data-pick-match data-id="' + escapeHtml(itemId) + '" data-tvdb="' + escapeHtml(String(best.tvdb_id || "")) + '" data-title="' + escapeHtml(best.title) + '" data-year="' + escapeHtml(String(best.year || 0)) + '">This is right</button>' +
@@ -3179,7 +3188,7 @@
             var idAttr = isTv ? ('data-tvdb="' + escapeHtml(String(c.tvdb_id || "")) + '"') : ('data-tmdb="' + escapeHtml(String(c.tmdb_id || "")) + '"');
             return '<li class="fix-cand">' +
               (c.poster ? '<img class="fix-cand-poster" width="40" height="60" src="' + escapeHtml(c.poster) + '" alt="" loading="lazy">' : '') +
-              '<div class="fix-cand-info"><strong class="fix-cand-title">' + escapeHtml(c.title) + (c.year ? ' (' + escapeHtml(String(c.year)) + ')' : '') + '</strong>' +
+              '<div class="fix-cand-info"><strong class="fix-cand-title">' + escapeHtml(formatTitleYear(c.title, c.year)) + '</strong>' +
               (c.network ? '<span class="fix-cand-meta">' + escapeHtml(c.network) + '</span>' : (c.overview ? '<span class="fix-cand-meta">' + escapeHtml(c.overview) + '</span>' : '')) +
               '</div><button type="button" class="btn btn-small" data-pick-match data-id="' + escapeHtml(itemId) + '" ' + idAttr + ' data-title="' + escapeHtml(c.title) + '" data-year="' + escapeHtml(String(c.year || 0)) + '">Choose</button></li>';
           }).join("") + '</ul>'
@@ -3233,7 +3242,7 @@
       if (warn) warn.remove();
       var cb = $("[data-fix-item]", row);
       if (!cb) {
-        var rowMain = $(".item-head", row) || $(".row", row) || row;
+        var rowMain = $(".item-row", row) || $(".item-head", row) || $(".row", row) || row;
         var label = document.createElement("label");
         label.className = "check";
         cb = document.createElement("input");
@@ -3257,7 +3266,7 @@
       }
       var picker = $("[data-fix-picker]", row);
       if (picker) {
-        picker.innerHTML = '<p class="fix-matched-note">Matched to <strong>' + escapeHtml(title || "") + (year ? ' (' + escapeHtml(String(year)) + ')' : '') + '</strong>. Ready to fix.</p>';
+        picker.innerHTML = '<p class="fix-matched-note">Matched to <strong>' + escapeHtml(formatTitleYear(title, year)) + '</strong>. Ready to fix.</p>';
       }
       if (gKey) recalcGroupCounts(gKey);
       refresh();
@@ -3650,6 +3659,8 @@
     var url = btn.getAttribute("data-logout-url");
     if (!url) return;
     btn.disabled = true;
+    swapPollStopped = true;
+    clearTimeout(swapPollTimer);
     fetch(url, {
       method: "POST",
       credentials: "same-origin",
@@ -3658,6 +3669,7 @@
     }).then(_safeJsonResp).then(function (res) {
       window.location.replace((res.data && res.data.redirect) || (document.body.getAttribute("data-sw-scope") || "/") + "login");
     }).catch(function () {
+      swapPollStopped = false;
       btn.disabled = false;
     });
   });
