@@ -11,7 +11,7 @@ from flask import (Blueprint, abort, current_app, g, jsonify, redirect, render_t
                    request, session, url_for)
 from markupsafe import Markup, escape
 
-from .. import __version__, alerts, auth as auth_mod, fixes, library, push, removal, replace, snapshots
+from .. import __version__, activity, alerts, auth as auth_mod, fixes, library, push, removal, replace, snapshots
 from ..servarr import ServiceError
 from . import model
 
@@ -24,6 +24,7 @@ PAGES = {
     "reclaim": "preview/reclaim.html",
     "oversized": "preview/oversized.html",
     "storage": "preview/storage.html",
+    "activity": "preview/activity.html",
 }
 
 
@@ -355,6 +356,24 @@ def _swap_candidates(items):
             int(item.get("savings_bytes") or item.get("saving_bytes") or 0)] for item in items or []]
 
 
+def _monitor():
+    return current_app.config.get("HEADROOM_MONITOR")
+
+
+def _activity_data(mode, state: str = "ready"):
+    snap = activity.snapshot(_cfg(), _store(), _monitor(), mode=mode, state=state)
+    href_map = {
+        "fixes": url_for("preview.fixes_page"),
+        "older": url_for("preview.reclaim_look", kind="older"),
+        "oversized": url_for("preview.oversized"),
+        "storage": url_for("preview.storage"),
+        "overview": url_for("preview.overview"),
+    }
+    for item in snap.get("in_progress") or []:
+        item["href"] = href_map.get(item.get("href_kind") or "", url_for("preview.activity_page"))
+    return snap
+
+
 def _base_context(active):
     mode, error = _prepare()
     state = _state()
@@ -374,6 +393,7 @@ def _base_context(active):
         "active": active,
         "reclaim_sub": "",
         "library_fixes": _library_fixes(mode, data),
+        "activity": _activity_data(mode, state),
         "source": mode,
         "fixture_mode": mode == "fixture",
         "service_error": error,
@@ -489,6 +509,7 @@ def _context(active):
         "tree": data["tree"],
         "look": _decorate_look(data.get("look") or model.build_look([]), links),
         "library_fixes": _decorate_fixes(_library_fixes(mode, data)),
+        "activity": _activity_data(mode, state),
         "reclaim_sub": "",
         "report": data["report"],
         "scan": data["scan"],
@@ -513,6 +534,19 @@ def overview():
     ranked.sort(key=lambda row: (-(row.get("index") or 0), row.get("title") or ""))
     context["next_entries"] = ranked
     return render_template(PAGES["overview"], **context)
+
+
+@bp.route("/activity")
+def activity_page():
+    context = _base_context("activity")
+    return render_template(PAGES["activity"], **context)
+
+
+@bp.route("/api/activity")
+def api_activity():
+    mode = library.source_of(_cfg())
+    state = _state()
+    return jsonify(_activity_data(mode, state))
 
 
 def _reclaim_page(sub="ranked"):

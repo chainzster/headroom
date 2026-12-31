@@ -101,6 +101,7 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
             "preview.reclaim": ("Reclaim", "reclaim"),
             "preview.reclaim_never": ("Never watched", "reclaim"),
             "preview.fixes_page": ("Library fixes", "fixes"),
+            "preview.activity_page": ("Activity", "activity"),
             "preview.more": ("More", "more"),
             "preview.settings": ("Settings", "settings"),
             "preview.oversized": ("Oversized", "oversized"),

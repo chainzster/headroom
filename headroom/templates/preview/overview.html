@@ -5,6 +5,22 @@
 {% block content %}
 {{ page_head('Overview') }}
 
+<section class="card also activity-tile" aria-labelledby="activity-tile-title" data-overview-activity{% if not activity.in_progress_count %} hidden{% endif %}>
+  <div class="card-head">
+    <h2 id="activity-tile-title" class="card-title">In progress</h2>
+    <a class="more" href="{{ url_for('preview.activity_page') }}">Activity</a>
+  </div>
+  <a class="row" href="{{ url_for('preview.activity_page') }}">
+    <span class="tile tile-live" aria-hidden="true"><span class="spinner"></span></span>
+    <span class="row-text">
+      <span class="row-title" data-overview-activity-title>{{ activity.overview_headline }}</span>
+      <span class="row-sub" data-overview-activity-sub>{{ activity.overview_sub }}</span>
+    </span>
+    <span class="row-value" data-overview-activity-count>{{ activity.in_progress_count }}</span>
+    {{ icon('chevron', 'row-chevron') }}
+  </a>
+</section>
+
 {% set status = {'warning': 'Getting full', 'high': 'Almost full', 'critical': 'Critically full'}.get(quota.level) %}
 {% set limit = {'warning': thresholds.warning, 'high': thresholds.high, 'critical': thresholds.critical}.get(quota.level) %}
 <div class="overview-layout">

@@ -1,0 +1,145 @@
+{% extends "preview/base.html" %}
+{% from "preview/_macros.html" import icon, page_head, state_panel %}
+{% block title %}Activity{% endblock %}
+
+{% block content %}
+<div data-activity-root data-url="{{ url_for('preview.api_activity') }}">
+{{ page_head('Activity', 'Running tasks and everything Headroom has fixed and reclaimed.') }}
+
+<section class="card" aria-labelledby="in-progress-title" data-activity-running>
+  <div class="card-head">
+    <h2 id="in-progress-title" class="card-title">In progress</h2>
+    <span class="card-sub" data-activity-running-count>{% if activity.in_progress_count %}{{ activity.in_progress_count }} running{% else %}Idle{% endif %}</span>
+  </div>
+  <ul class="group activity-list" data-activity-running-list{% if not activity.in_progress %} hidden{% endif %}>
+    {% for item in activity.in_progress %}
+    <li>
+      <a class="row activity-row" href="{{ item.href }}">
+        <span class="tile tile-live" aria-hidden="true"><span class="spinner"></span></span>
+        <span class="row-text">
+          <span class="row-title activity-row-head">
+            <span>{{ item.title }}</span>
+            <span class="activity-chip">{{ item.state }}</span>
+          </span>
+          <span class="row-sub">{{ item.detail }}</span>
+          {% if item.progress_pct is not none %}
+          <span class="activity-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ item.progress_pct }}" aria-label="{{ item.title }} progress">
+            <span class="activity-progress-bar" style="width: {{ item.progress_pct }}%"></span>
+          </span>
+          {% endif %}
+        </span>
+        {% if item.saving_bytes %}<span class="row-value">~{{ item.saving_bytes|compact }}</span>{% endif %}
+        {{ icon('chevron', 'row-chevron') }}
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  <div data-activity-running-empty{% if activity.in_progress %} hidden{% endif %}>
+    {{ state_panel('empty', 'Nothing in progress', 'Swaps, library fixes, syncs, and disk scans appear here while they run.', glyph='check') }}
+  </div>
+</section>
+
+<section class="activity-stats" aria-label="Summary" data-activity-summary>
+  <div class="card stat-card">
+    <span class="stat-label">Space saved</span>
+    <strong class="stat-value" data-stat-saved>{{ activity.summary.space_saved_bytes|size }}</strong>
+    <span class="stat-sub" data-stat-saved-sub>
+      {% if activity.summary.space_saved_bytes %}
+      {{ activity.summary.swap_saved_bytes|size }} swapped · {{ activity.summary.deleted_bytes|size }} deleted
+      {% else %}From swaps and deletions{% endif %}
+    </span>
+  </div>
+  <div class="card stat-card">
+    <span class="stat-label">Reclaimed</span>
+    <strong class="stat-value" data-stat-reclaimed>{{ activity.summary.reclaimed_count }}</strong>
+    <span class="stat-sub" data-stat-reclaimed-sub>{{ activity.summary.swapped_count }} swapped · {{ activity.summary.deleted_count }} removed</span>
+  </div>
+  <div class="card stat-card">
+    <span class="stat-label">Library fixes</span>
+    <strong class="stat-value" data-stat-fixed>{{ activity.summary.fixed_count }}</strong>
+    <span class="stat-sub" data-stat-fixed-sub>
+      {% if activity.summary.fixed_count %}
+        {% set fg = activity.summary.fixed_by_group %}
+        {% set bits = [] %}
+        {% if fg.get('missing_plex') %}{% set _ = bits.append(fg.get('missing_plex') ~ ' Plex') %}{% endif %}
+        {% if fg.get('missing_radarr') %}{% set _ = bits.append(fg.get('missing_radarr') ~ ' imported') %}{% endif %}
+        {% if fg.get('not_in_radarr') %}{% set _ = bits.append(fg.get('not_in_radarr') ~ ' added') %}{% endif %}
+        {% if bits %}{{ bits|join(' · ') }}{% else %}{{ activity.summary.fixed_runs_count }} completed{% endif %}
+      {% else %}No fixes recorded yet{% endif %}
+    </span>
+  </div>
+</section>
+
+<section class="card" aria-labelledby="reclaimed-title">
+  <div class="card-head">
+    <h2 id="reclaimed-title" class="card-title">Reclaimed &amp; swapped</h2>
+    <span class="card-sub" data-reclaimed-meta>{% if activity.summary.reclaimed_count %}{{ activity.summary.reclaimed_count }} items · {{ activity.summary.space_saved_bytes|size }}{% else %}None yet{% endif %}</span>
+  </div>
+  <ul class="group" data-activity-reclaimed-list{% if not activity.reclaimed_recent %} hidden{% endif %}>
+    {% for item in activity.reclaimed_recent %}
+    <li class="row activity-history-row">
+      <span class="tile tile-plain">{{ icon('oversized' if item.kind == 'swap' else 'reclaim') }}</span>
+      <span class="row-text">
+        <span class="row-title">{{ item.title }}</span>
+        <span class="row-sub">{{ item.detail }}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
+      </span>
+      {% if item.saved_bytes %}<span class="row-value">+{{ item.saved_bytes|size }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  <div data-activity-reclaimed-empty{% if activity.reclaimed_recent %} hidden{% endif %}>
+    {{ state_panel('empty', 'Nothing reclaimed yet', 'Completed swaps and deleted titles will be summarised here.', glyph='check') }}
+  </div>
+</section>
+
+<section class="card" aria-labelledby="fixed-title">
+  <div class="card-head">
+    <h2 id="fixed-title" class="card-title">Fixed</h2>
+    <span class="card-sub" data-fixed-meta>{% if activity.summary.fixed_count %}{{ activity.summary.fixed_count }} fixed{% else %}None yet{% endif %}</span>
+  </div>
+  <ul class="group" data-activity-fixed-list{% if not activity.fixed_recent %} hidden{% endif %}>
+    {% for item in activity.fixed_recent %}
+    <li class="row activity-history-row">
+      <span class="tile tile-plain">{{ icon('check') }}</span>
+      <span class="row-text">
+        <span class="row-title">{{ item.title }}</span>
+        <span class="row-sub">{{ item.group_label }}{% if item.detail %} · {{ item.detail }}{% endif %}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+  <div data-activity-fixed-empty{% if activity.fixed_recent %} hidden{% endif %}>
+    {{ state_panel('empty', 'Nothing fixed yet', 'Completed Library fixes will appear here.', glyph='check') }}
+  </div>
+
+  {% if activity.attention_count %}
+  <details class="fix-decision activity-attention">
+    <summary class="fix-decision-summary">
+      <span>Needs attention</span>
+      <span class="nav-count">{{ activity.attention_count }}</span>
+    </summary>
+    <ul class="group">
+      {% for item in activity.swap_attention %}
+      <li class="row activity-history-row">
+        <span class="tile tile-plain">{{ icon('alert') }}</span>
+        <span class="row-text">
+          <span class="row-title">{{ item.title }}</span>
+          <span class="row-sub">Swap · {{ item.state }}{% if item.detail %} · {{ item.detail }}{% endif %}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
+        </span>
+      </li>
+      {% endfor %}
+      {% for item in activity.fix_attention %}
+      <li class="row activity-history-row">
+        <span class="tile tile-plain">{{ icon('alert') }}</span>
+        <span class="row-text">
+          <span class="row-title">{{ item.title }}</span>
+          <span class="row-sub">{{ item.group_label }} · {{ item.status }}{% if item.detail %} · {{ item.detail }}{% endif %}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
+        </span>
+      </li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</section>
+</div>
+{% endblock %}

@@ -144,6 +144,11 @@ CREATE TABLE IF NOT EXISTS library_fix_log (
     ts   INTEGER NOT NULL,
     json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reclaim_log (
+    id   INTEGER PRIMARY KEY,
+    ts   INTEGER NOT NULL,
+    json TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS plex_history_ts ON plex_history(ts);
 
 -- One row per UTC day after hourly rows pass 30 days. The values are the
@@ -262,6 +267,10 @@ class Store:
             self._migrate_library_blobs(db)
             db.execute(
                 "CREATE TABLE IF NOT EXISTS library_fix_log ("
+                "id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, json TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS reclaim_log ("
                 "id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, json TEXT NOT NULL)"
             )
             db.execute(
@@ -914,12 +923,36 @@ class Store:
     def save_fix_lookup_cache(self, cache: Dict[str, Dict]) -> None:
         self.save_setting("fixes_lookup_cache", dict(cache or {}))
 
-    def fix_log(self, limit: int = 40) -> List[Dict]:
+    def add_reclaim_log(self, row: Dict) -> None:
+        entry = dict(row or {})
+        ts = int(entry.get("ts") or 0) or int(time.time())
+        entry["ts"] = ts
+        with self._lock, self._connect() as db:
+            db.execute(
+                "INSERT INTO reclaim_log (ts, json) VALUES (?, ?)",
+                (ts, json.dumps(entry)),
+            )
+
+    def reclaim_log(self, limit: Optional[int] = 100) -> List[Dict]:
         with self._connect() as db:
-            rows = db.execute(
-                "SELECT json FROM library_fix_log ORDER BY id DESC LIMIT ?",
-                (int(limit),),
-            ).fetchall()
+            if limit is None:
+                rows = db.execute("SELECT json FROM reclaim_log ORDER BY id DESC").fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT json FROM reclaim_log ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def fix_log(self, limit: Optional[int] = 40) -> List[Dict]:
+        with self._connect() as db:
+            if limit is None:
+                rows = db.execute("SELECT json FROM library_fix_log ORDER BY id DESC").fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT json FROM library_fix_log ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def keep_rows(self) -> List[Dict]:

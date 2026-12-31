@@ -34,6 +34,7 @@
 <body data-page="{{ active }}" data-reclaim-sub="{{ reclaim_sub or '' }}" data-start-never="{{ '1' if start_never else '' }}" data-start-type="{{ start_type or '' }}" data-state="{{ state }}"
       data-source="{{ source }}" data-can-delete="{{ '1' if can_delete else '0' }}"
       data-csrf="{{ csrf_token }}" data-delete-tip="{{ delete_tip }}"
+      data-activity-url="{{ url_for('preview.api_activity') }}"
       data-sw="{{ url_for('service_worker') }}" data-sw-scope="{{ request.script_root }}/">
   <a class="skip" href="#main">Skip to content</a>
   {% include "preview/_icons.html" %}
@@ -87,6 +88,12 @@
           <a href="{{ url_for('preview.fixes_page') }}"{% if active == 'fixes' %} aria-current="page"{% endif %}>
             {{ icon('alert') }}<span class="nav-label-full">Library fixes</span><span class="nav-label-short">Fixes</span>
             {% if library_fixes.fixable %}<span class="nav-count">{{ library_fixes.fixable }}</span>{% endif %}
+          </a>
+        </li>
+        <li>
+          <a href="{{ url_for('preview.activity_page') }}"{% if active == 'activity' %} aria-current="page"{% endif %}>
+            {{ icon('activity') }}<span>Activity</span>
+            <span class="nav-count nav-count-live" data-activity-nav-count{% if not activity.in_progress_count %} hidden{% endif %}>{{ activity.in_progress_count }}</span>
           </a>
         </li>
         <li class="nav-desktop-only">

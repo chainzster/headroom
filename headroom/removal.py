@@ -235,9 +235,19 @@ def _sync_after_delete(cfg: Config, store) -> None:
 def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
     planned = plan(cfg, selection, store)
     if library.source_of(cfg) == "fixture":
+        now_ts = int(time.time())
         with _FIXTURE_LOCK:
             _FIXTURE_REMOVED.update(item["id"] for item in planned["items"])
             for item in planned["items"]:
+                _FIXTURE_RECLAIM_LOG.append({
+                    "id": item["id"],
+                    "title": item["title"],
+                    "kind": item.get("kind") or "movie",
+                    "bytes": int(item.get("bytes") or 0),
+                    "action": item.get("handler") or item.get("kind") or "delete",
+                    "seasons": len(item.get("seasons") or []),
+                    "ts": now_ts,
+                })
                 for season in item.get("seasons") or []:
                     _FIXTURE_REMOVED.add(season["id"])
         return {"ok": True, "bytes": planned["bytes"], "count": planned["count"],
@@ -268,6 +278,19 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
                 _delete_seasons(sonarr, {}, series_id, item["seasons"])
             done.append(item["id"])
             freed += int(item["bytes"])
+            if store is not None:
+                try:
+                    store.add_reclaim_log({
+                        "id": item["id"],
+                        "title": item["title"],
+                        "kind": item.get("kind") or "movie",
+                        "bytes": int(item.get("bytes") or 0),
+                        "action": item.get("handler") or item.get("kind") or "delete",
+                        "seasons": len(item.get("seasons") or []),
+                        "ts": int(time.time()),
+                    })
+                except Exception:
+                    log.warning("Could not record reclaim log for %s", item.get("id"))
             results.append({"id": item["id"], "title": item["title"], "ok": True})
         except (ServiceError, RemovalError, OSError) as exc:
             failed_ids.add(item["id"])
@@ -514,6 +537,7 @@ def _episode_files(sonarr: Sonarr, series_id: int) -> List[Dict]:
 
 _FIXTURE_LOCK = threading.Lock()
 _FIXTURE_REMOVED = set()  # type: set
+_FIXTURE_RECLAIM_LOG: List[Dict] = []
 
 
 def _partial_index(cfg: Config, store=None) -> Dict[str, Dict]:
@@ -563,8 +587,19 @@ def plan_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
 def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
     planned = plan_partials(cfg, raw_ids, store)
     if library.source_of(cfg) == "fixture":
+        now_ts = int(time.time())
         with _FIXTURE_LOCK:
             _FIXTURE_REMOVED.update(item["id"] for item in planned["items"])
+            for item in planned["items"]:
+                _FIXTURE_RECLAIM_LOG.append({
+                    "id": item["id"],
+                    "title": item.get("name") or item["id"],
+                    "kind": "incomplete",
+                    "bytes": int(item.get("bytes") or 0),
+                    "action": "delete_partial",
+                    "seasons": 0,
+                    "ts": now_ts,
+                })
         return {"ok": True, "bytes": planned["bytes"], "count": planned["count"], "fixture": True}
     roots = _partial_roots(cfg, store)
     # Fail closed if Transmission is enabled and cannot be queried.
@@ -592,6 +627,19 @@ def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
             raise RemovalError("%s is still downloading" % item["name"], 409)
         _safe_unlink(raw_path, roots, "download")
         deleted.append(item["id"])
+        if store is not None:
+            try:
+                store.add_reclaim_log({
+                    "id": item["id"],
+                    "title": item.get("name") or item["id"],
+                    "kind": "incomplete",
+                    "bytes": int(item.get("bytes") or 0),
+                    "action": "delete_partial",
+                    "seasons": 0,
+                    "ts": int(time.time()),
+                })
+            except Exception:
+                log.warning("Could not record reclaim log for %s", item.get("id"))
     library.invalidate()
     if store is not None:
         threading.Thread(target=_sync_after_delete, args=(cfg, store),
@@ -624,6 +672,12 @@ def fixture_removed() -> set:
         return set(_FIXTURE_REMOVED)
 
 
+def fixture_reclaim_log() -> List[Dict]:
+    with _FIXTURE_LOCK:
+        return list(reversed(_FIXTURE_RECLAIM_LOG))
+
+
 def reset_fixture_removed() -> None:
     with _FIXTURE_LOCK:
         _FIXTURE_REMOVED.clear()
+        _FIXTURE_RECLAIM_LOG.clear()

@@ -446,7 +446,7 @@ def cached_index(cfg: Config, store=None) -> Dict[str, Any]:
 def sync_status(cfg: Config, store) -> Dict[str, Any]:
     if source_of(cfg) != "live" or store is None:
         return {"live": False, "label": "", "tip": "", "can_refresh": False, "synced_at": None,
-                "history_incomplete": False}
+                "history_incomplete": False, "running": False}
     state = store.library_meta() or {}
     synced = state.get("synced_at")
     label = "Not synced yet" if not synced else "Synced %s" % model.format_ago(int(synced))
@@ -476,7 +476,7 @@ def sync_status(cfg: Config, store) -> Dict[str, Any]:
         "live": True, "label": label, "tip": " ".join(bits),
         "can_refresh": can, "synced_at": synced, "error": state.get("error"),
         "calls": state.get("calls"), "duration": state.get("duration"),
-        "history_incomplete": False,
+        "history_incomplete": False, "running": running,
     }
 
 

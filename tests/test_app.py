@@ -77,7 +77,7 @@ def test_directory_scan(env):
     cfg, store, mon, _ = env
     os.makedirs(os.path.join(cfg.scan_path, "big", "inner"))
     with open(os.path.join(cfg.scan_path, "big", "inner", "f"), "wb") as fh:
-        fh.write(b"x" * 200000)
+        fh.write(b"x" * 500000)
     mon.scan_once()
     assert mon.scan_error is None
     top = store.dir_listing("", 5)

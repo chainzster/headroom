@@ -2812,8 +2812,152 @@
 
   }
 
+  var activityPollTimer = null;
+  var activityPollInFlight = false;
+  function renderActivityRunning(list, emptyEl, countEl, items) {
+    if (countEl) countEl.textContent = items.length ? (items.length + " running") : "Idle";
+    if (!list || !emptyEl) return;
+    if (!items.length) {
+      list.hidden = true;
+      list.textContent = "";
+      emptyEl.hidden = false;
+      return;
+    }
+    emptyEl.hidden = true;
+    list.hidden = false;
+    list.textContent = "";
+    items.forEach(function (item) {
+      var li = document.createElement("li");
+      var a = document.createElement("a");
+      a.className = "row activity-row";
+      a.href = item.href || "#";
+      var tile = document.createElement("span");
+      tile.className = "tile tile-live";
+      tile.setAttribute("aria-hidden", "true");
+      var sp = document.createElement("span");
+      sp.className = "spinner";
+      tile.appendChild(sp);
+      var text = document.createElement("span");
+      text.className = "row-text";
+      var head = document.createElement("span");
+      head.className = "row-title activity-row-head";
+      var titleSpan = document.createElement("span");
+      titleSpan.textContent = item.title || "";
+      var chip = document.createElement("span");
+      chip.className = "activity-chip";
+      chip.textContent = item.state || "Running";
+      head.appendChild(titleSpan);
+      head.appendChild(chip);
+      text.appendChild(head);
+      var sub = document.createElement("span");
+      sub.className = "row-sub";
+      sub.textContent = item.detail || "";
+      text.appendChild(sub);
+      if (typeof item.progress_pct === "number") {
+        var barWrap = document.createElement("span");
+        barWrap.className = "activity-progress";
+        barWrap.setAttribute("role", "progressbar");
+        barWrap.setAttribute("aria-valuemin", "0");
+        barWrap.setAttribute("aria-valuemax", "100");
+        barWrap.setAttribute("aria-valuenow", String(item.progress_pct));
+        var bar = document.createElement("span");
+        bar.className = "activity-progress-bar";
+        bar.style.width = Math.max(0, Math.min(100, item.progress_pct)) + "%";
+        barWrap.appendChild(bar);
+        text.appendChild(barWrap);
+      }
+      a.appendChild(tile);
+      a.appendChild(text);
+      if (item.saving_bytes > 0) {
+        var val = document.createElement("span");
+        val.className = "row-value";
+        val.textContent = "~" + compactSwapSize(item.saving_bytes);
+        a.appendChild(val);
+      }
+      li.appendChild(a);
+      list.appendChild(li);
+    });
+  }
+
+  function applyActivitySnapshot(data) {
+    if (!data || typeof data !== "object") return;
+    var count = Number(data.in_progress_count || 0);
+    var navBadge = $("[data-activity-nav-count]");
+    if (navBadge) {
+      navBadge.hidden = !count;
+      navBadge.textContent = String(count);
+    }
+    var ovTile = $("[data-overview-activity]");
+    if (ovTile) {
+      ovTile.hidden = !count;
+      setText("[data-overview-activity-title]", data.overview_headline || "");
+      setText("[data-overview-activity-sub]", data.overview_sub || "");
+      setText("[data-overview-activity-count]", String(count));
+    }
+    if ($("[data-activity-root]")) {
+      renderActivityRunning(
+        $("[data-activity-running-list]"),
+        $("[data-activity-running-empty]"),
+        $("[data-activity-running-count]"),
+        Array.isArray(data.in_progress) ? data.in_progress : []
+      );
+      var sum = data.summary || {};
+      var saved = Number(sum.space_saved_bytes || 0);
+      var swapSaved = Number(sum.swap_saved_bytes || 0);
+      var delSaved = Number(sum.deleted_bytes || 0);
+      var recCount = Number(sum.reclaimed_count || 0);
+      var fixedCount = Number(sum.fixed_count || 0);
+      setText("[data-stat-saved]", fmtSize(saved));
+      setText("[data-stat-saved-sub]", saved > 0 ? (fmtSize(swapSaved) + " swapped · " + fmtSize(delSaved) + " deleted") : "From swaps and deletions");
+      setText("[data-stat-reclaimed]", String(recCount));
+      setText("[data-stat-reclaimed-sub]", Number(sum.swapped_count || 0) + " swapped · " + Number(sum.deleted_count || 0) + " removed");
+      setText("[data-stat-fixed]", String(fixedCount));
+      setText("[data-reclaimed-meta]", recCount ? (recCount + " items · " + fmtSize(saved)) : "None yet");
+      setText("[data-fixed-meta]", fixedCount ? (fixedCount + " fixed") : "None yet");
+    }
+  }
+
+  function pollActivity() {
+    clearTimeout(activityPollTimer);
+    if (swapPollStopped || document.hidden || activityPollInFlight) return;
+    var url = document.body.getAttribute("data-activity-url") || ($("[data-activity-root]") && $("[data-activity-root]").getAttribute("data-url"));
+    if (!url) return;
+    activityPollInFlight = true;
+    fetch(url, { credentials: "same-origin", cache: "no-store" })
+      .then(function (resp) {
+        if (resp.status === 401 || resp.status === 403) {
+          swapPollStopped = true;
+          throw new Error("Auth required");
+        }
+        if (!resp.ok) throw new Error("Activity unavailable");
+        return resp.json().catch(function () { return null; });
+      })
+      .then(function (data) {
+        activityPollInFlight = false;
+        if (data) applyActivitySnapshot(data);
+        var active = Number((data && data.in_progress_count) || 0) > 0;
+        if (!swapPollStopped && !document.hidden) activityPollTimer = setTimeout(pollActivity, active ? 3000 : 15000);
+      })
+      .catch(function () {
+        activityPollInFlight = false;
+        if (!swapPollStopped && !document.hidden) activityPollTimer = setTimeout(pollActivity, 15000);
+      });
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && !swapPollStopped && (page === "overview" || page === "activity")) {
+      pollActivity();
+    }
+  });
+
+  function initActivityPolling() {
+    if (page !== "overview" && page !== "activity") return;
+    pollActivity();
+  }
+
   initShell();
   pollSwapJobs();
+  initActivityPolling();
   initTheme();
   initRefresh();
   initReplace();
@@ -3661,6 +3805,7 @@
     btn.disabled = true;
     swapPollStopped = true;
     clearTimeout(swapPollTimer);
+    clearTimeout(activityPollTimer);
     fetch(url, {
       method: "POST",
       credentials: "same-origin",
