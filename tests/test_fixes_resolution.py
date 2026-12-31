@@ -372,6 +372,35 @@ def test_imdb_and_exact_tv_auto_match_and_short_unnumbered_plex_poll(tmp_path):
         assert by_id["tv-bbc"]["selectable"] is False
         assert by_id["tv-bbc"]["warning_kind"] == "confirm_show"
 
+        # Legacy cached TV entry saved before tv_checked existed should still upgrade cleanly.
+        import time as _t
+        store.save_fix_lookup_cache({
+            "tv-hm-legacy": {
+                "ts": int(_t.time()),
+                "media": "tv",
+                "query": "Hairy Maclary",
+                "confident": None,
+                "candidates": [
+                    {"tvdb_id": "81861", "title": "Hairy Maclary", "year": 1996},
+                    {"tvdb_id": "398995", "title": "Hairy Scary", "year": 2008},
+                ],
+            }
+        })
+        legacy_found = {
+            "groups": [{
+                "key": "not_in_radarr",
+                "items": [{
+                    "id": "tv-hm-legacy", "media": "tv", "title": "Hairy Maclary", "year": 0,
+                    "warning": "Matched by title only. Check this is the right show.",
+                    "ambiguous": True, "selectable": False,
+                }],
+            }]
+        }
+        legacy_out = fixes.enrich_warnings(cfg, store, legacy_found)
+        hm_leg = legacy_out["groups"][0]["items"][0]
+        assert hm_leg["tvdb_id"] == "81861"
+        assert hm_leg["selectable"] is True
+
         # Unnumbered TV file in _fix_missing_plex gives actionable message promptly
         ep_path = tmp_path / "TV" / "BBC" / "Zog.mp4"
         ep_path.parent.mkdir(parents=True)

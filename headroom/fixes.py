@@ -1886,7 +1886,7 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
             })
         cands = _rank_tv_candidates(cleaned, yr, cands)
         confident = _confident_tv_match(cleaned, yr, cands)
-        return {"query": term, "media": "tv", "candidates": cands[:6], "confident": confident}
+        return {"query": term, "media": "tv", "candidates": cands[:6], "confident": confident, "tv_checked": True}
 
     radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
     imdb_id = ""
@@ -1986,7 +1986,7 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
                     str(item.get("path") or ""),
                 )
                 cands = _rank_tv_candidates(cleaned, yr, cands)
-                if "confident" not in res and cands:
+                if cache_fresh and not res.get("tv_checked") and cands:
                     confident = _confident_tv_match(cleaned, yr, cands)
             else:
                 cands = _normalize_candidate_titles(cands)
