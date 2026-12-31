@@ -846,4 +846,65 @@ def test_fixes_frontend_year_dedupe_checkbox_and_logout_poll_stop():
     assert "endswith('(' ~ " in tpl
 
 
+def test_localdb_stale_metadata_deleted_at_with_live_media_part_is_not_plex_deleted(tmp_path):
+    import sqlite3
+    from headroom import localdb
+
+    live_file = tmp_path / "The.Odyssey.2026.WEBRip.mkv"
+    old_file = tmp_path / "The.Odyssey.2026.BluRay.mkv"
+    deleted_file = tmp_path / "Gone.In.Plex.2024.mkv"
+    live_file.write_bytes(b"live")
+    deleted_file.write_bytes(b"gone")
+    # Note: old_file does not exist on disk, matching Plex after file replacement.
+
+    plex_db = tmp_path / "com.plexapp.plugins.library.db"
+    conn = sqlite3.connect(plex_db)
+    conn.executescript("""
+        CREATE TABLE metadata_items (
+            id INTEGER PRIMARY KEY, metadata_type INTEGER, parent_id INTEGER,
+            title TEXT, year INTEGER, added_at INTEGER, guid TEXT, deleted_at INTEGER,
+            library_section_id INTEGER
+        );
+        CREATE TABLE media_items (
+            id INTEGER PRIMARY KEY, metadata_item_id INTEGER, deleted_at INTEGER, size INTEGER
+        );
+        CREATE TABLE media_parts (
+            id INTEGER PRIMARY KEY, media_item_id INTEGER, file TEXT, size INTEGER, deleted_at INTEGER
+        );
+        INSERT INTO metadata_items VALUES
+            (292690, 1, NULL, 'The Odyssey', 2026, 1700000000, 'plex://movie/odyssey', 1794988019, 1),
+            (300001, 1, NULL, 'Gone In Plex', 2024, 1700000000, 'plex://movie/gone', 1794988019, 1);
+        INSERT INTO media_items VALUES
+            (316007, 292690, 1794988019, 22659311585),
+            (316679, 292690, NULL, 22333075923),
+            (400001, 300001, 1794988019, 1000);
+    """)
+    conn.execute("INSERT INTO media_parts VALUES (940059, 316007, ?, 22659311585, 1794988019)", (str(old_file),))
+    conn.execute("INSERT INTO media_parts VALUES (940731, 316679, ?, 22333075923, NULL)", (str(live_file),))
+    conn.execute("INSERT INTO media_parts VALUES (500001, 400001, ?, 1000, 1794988019)", (str(deleted_file),))
+    conn.commit()
+    conn.close()
+
+    localdb.reset_file_cache()
+    items = localdb.read_plex_items(str(plex_db))
+    assert items["292690"]["plex_deleted"] is False
+    assert items["292690"]["files"] == [str(live_file)]
+    assert items["300001"]["plex_deleted"] is True
+    assert items["300001"]["files"] == [str(deleted_file)]
+
+    catalog = fixes.catalog_rows(items)
+    found = fixes.detect({
+        "radarr_movies.json": [],
+        "plex_catalog.json": catalog,
+        "plex_movies.json": [],
+        "movie_copies.json": [],
+        "_torrents": [],
+    })
+    mp = next(g["items"] for g in found["groups"] if g["key"] == "missing_plex")
+    mp_paths = {it["path"] for it in mp}
+    assert str(live_file) not in mp_paths
+    assert str(deleted_file) in mp_paths
+
+
+
 

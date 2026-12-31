@@ -522,22 +522,27 @@ def _attach_files(conn: sqlite3.Connection, items: Dict[str, Dict[str, Any]],
         % (_ident(meta_id), _ident(file_col), size_sql, media_deleted_sql, part_deleted_sql,
            width_sql, height_sql, _ident(part_media), _ident(media_id))
     )
+    has_live_part = set()
+    has_deleted_part = set()
     for raw in conn.execute(sql):
-        item = items.get(str(raw["rating_key"]))
+        rk = str(raw["rating_key"])
+        item = items.get(rk)
         if not item:
             continue
         path = str(raw["file"] or "")
-        # Plex can mark an item deleted while the file is still on disk.
-        # Keep that file when it is still there. A missing file stays out.
-        marked_deleted = (_plex_deleted(item.get("deleted_at"))
-                          or _plex_deleted(raw["media_deleted"])
-                          or _plex_deleted(raw["part_deleted"]))
+        # Plex can leave a stale metadata_items.deleted_at after replacing a
+        # file, or mark one media_item/media_part deleted while another live
+        # copy is still attached and on disk.
+        part_deleted = (_plex_deleted(raw["media_deleted"])
+                        or _plex_deleted(raw["part_deleted"]))
         if path and not file_present(path, dir_cache):
             continue
-        if marked_deleted and not path:
+        if (part_deleted or _plex_deleted(item.get("deleted_at"))) and not path:
             continue
-        if marked_deleted:
-            item["plex_deleted"] = True
+        if part_deleted:
+            has_deleted_part.add(rk)
+        else:
+            has_live_part.add(rk)
         # The same file can be attached through more than one media row.
         # Count that path once so a season is not larger than its files.
         if path and path in item["files"]:
@@ -556,6 +561,13 @@ def _attach_files(conn: sqlite3.Connection, items: Dict[str, Dict[str, Any]],
                 item["size"] += int(raw["size"] or 0)
             except (TypeError, ValueError):
                 pass
+    for rk, item in items.items():
+        if rk in has_live_part:
+            item["plex_deleted"] = False
+        elif rk in has_deleted_part:
+            item["plex_deleted"] = True
+        else:
+            item["plex_deleted"] = False
     _keep_files_on_disk(items)
 
 
