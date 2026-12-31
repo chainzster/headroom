@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional
 from . import localdb, match, plex, transmission
 from .config import Config
@@ -32,8 +33,9 @@ GROUP_HELP = {
 
 PLEX_SCAN_WAIT_SECONDS = 120.0
 PLEX_SCAN_POLL_SECONDS = 4.0
-IMPORT_WAIT_SECONDS = 1.8
-IMPORT_POLL_SECONDS = 0.45
+PLEX_UNNUMBERED_TV_WAIT_SECONDS = 12.0
+IMPORT_WAIT_SECONDS = 8.0
+IMPORT_POLL_SECONDS = 0.5
 
 _JOB_LOCK = threading.Lock()
 _JOB: Dict[str, Any] = {"running": False}
@@ -237,7 +239,7 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
             action = "Scan %s in Plex." % _folder_label(path)
         else:
             problem = "Radarr has this movie with no file, and the file is on disk."
-        add(_row(
+        row = _row(
             group, path, _row_bytes(path, (plex_item or {}).get("files")),
             movie.get("title") or (plex_item or {}).get("title"),
             movie.get("year") or (plex_item or {}).get("year"),
@@ -247,7 +249,10 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
             radarr_id=movie.get("id"),
             problem=problem, action=action, warning=warning, ambiguous=ambiguous,
             torrents=torrents, dest=folder,
-        ))
+        )
+        if movie_section:
+            row["movie_section_id"] = movie_section
+        add(row)
 
     for item in catalog:
         if item.get("plex_deleted"):
@@ -267,7 +272,7 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
             warning = "Plex has no TMDb id for this film, so Radarr cannot add it safely."
             ambiguous = True
         title_hits = movies_by_title.get(match.norm_title(item.get("title") or "")) or []
-        if title_hits and not any(_same_film(movie, item, mappings) for movie in title_hits):
+        if title_hits and any(_could_be_same_film(movie, item) for movie in title_hits):
             warning = "A Radarr movie has a similar title. Check this is a different film."
             ambiguous = True
         folder = "Movies/%s (%s)" % (item.get("title") or "Title", item.get("year") or "")
@@ -275,7 +280,7 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
         action = "Add it to Radarr, then import and move to %s." % folder
         if _torrent_ids(path, torrents):
             action = "Remove the torrent and keep the file, then " + action[0].lower() + action[1:]
-        add(_row(
+        row = _row(
             "not_in_radarr", path, _row_bytes(path, item.get("files")),
             item.get("title"), item.get("year"),
             section_id=item.get("section_id"),
@@ -284,7 +289,10 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
             problem="Plex has this film, and Radarr does not.",
             action=action, warning=warning, ambiguous=ambiguous,
             torrents=torrents, dest=folder,
-        ))
+        )
+        if movie_section:
+            row["movie_section_id"] = movie_section
+        add(row)
 
     _detect_tv(payloads, mappings, items, seen, torrents)
     _stamp_rows(items, payloads)
@@ -545,6 +553,21 @@ def _detect_tv(payloads, mappings, items, seen, torrents) -> None:
     series = list(payloads.get("sonarr_series.json") or [])
     series_by_id = {int(row["id"]): row for row in series if row.get("id") is not None}
     shows = {match.norm_path(row.get("folder") or ""): row for row in (inventory.get("shows") or [])}
+    plex_movie_files = set()
+    for cat_item in payloads.get("plex_catalog.json") or []:
+        if cat_item.get("plex_deleted"):
+            continue
+        cat_size = int(cat_item.get("size") or 0)
+        for cat_path in cat_item.get("files") or []:
+            mapped = _mapped(cat_path, mappings)
+            if not mapped:
+                continue
+            bname = os.path.basename(mapped).lower()
+            if not bname:
+                continue
+            fsize = _size(mapped) or cat_size
+            if fsize > 0:
+                plex_movie_files.add((bname, fsize))
 
     def add(item):
         path = match.norm_path(item.get("path") or "")
@@ -616,18 +639,30 @@ def _detect_tv(payloads, mappings, items, seen, torrents) -> None:
             continue
         if path not in plex_paths:
             base_title = show.get("title") or os.path.basename(folder)
+            fsize = _size(path)
+            warning = ""
+            warning_kind = ""
+            if not _has_tv_episode_numbering(path):
+                warning_kind = "unscannable_tv"
+                if (os.path.basename(path).lower(), fsize) in plex_movie_files:
+                    warning = "Duplicate of a file already in Plex Movies; Plex’s TV scanner skips files without SxxExx numbering."
+                else:
+                    warning = "Filename has no SxxExx episode number, so Plex’s TV scanner skips it. Rename with SxxExx or ignore."
             row = _row(
-                "missing_plex", path, _size(path),
+                "missing_plex", path, fsize,
                 _tv_episode_title(base_title, item, path),
                 show.get("year"),
                 "The episode file is on disk, and Plex has no item for it.",
                 "Scan %s in Plex." % _folder_label(path),
-                torrents, section_id=_tv_section(payloads),
+                torrents, warning=warning, ambiguous=False,
+                section_id=_tv_section(payloads),
                 rating_key=show.get("rating_key"),
             )
             row["media"] = "tv"
             row["app"] = "Plex"
             row["show_title"] = _strip_trailing_year(base_title, row.get("year"))
+            if warning_kind:
+                row["warning_kind"] = warning_kind
             if series_row:
                 row["series_id"] = series_row.get("id")
             add(row)
@@ -693,6 +728,190 @@ def _tv_section(payloads) -> str:
     return ""
 
 
+_TV_NUMBERING_RE = re.compile(
+    r"(?:S\d{1,2}E\d{1,3}|\b\d{1,2}x\d{2,3}\b|\b(?:19|20)\d{2}[.\-_ ]\d{2}[.\-_ ]\d{2}\b|\bE\d{2,3}\b)",
+    re.IGNORECASE,
+)
+_TV_SXEX_RE = re.compile(r"(?:S(\d{1,2})E(\d{1,3})|\b(\d{1,2})x(\d{1,3})\b)", re.IGNORECASE)
+_TV_STANDALONE_EP_RE = re.compile(
+    r"(?:\bE(\d{1,3})\b|\bEp\.?\s*(\d{1,3})\b|\bEpisode\s+(\d{1,3})\b)",
+    re.IGNORECASE,
+)
+_SEASON_DIR_RE = re.compile(r"\bSeason\s*(\d{1,2})\b", re.IGNORECASE)
+_EP_PREFIX_RE = re.compile(r"^(?:data|part|chapter)\s*\d+\s*[:.\-–—]\s*", re.IGNORECASE)
+
+
+def _has_tv_episode_numbering(path: str) -> bool:
+    return bool(_TV_NUMBERING_RE.search(os.path.basename(str(path or ""))))
+
+
+def _norm_ep_text(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    folded = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+
+
+def _match_sonarr_episodes(path: str, episodes: List[Dict]) -> List[Dict]:
+    if not path or not episodes:
+        return []
+    fname = os.path.basename(path)
+    # 1. Explicit SxxExx or 1x02
+    m = _TV_SXEX_RE.search(fname)
+    if m:
+        season = int(m.group(1) if m.group(1) is not None else m.group(3))
+        ep_num = int(m.group(2) if m.group(2) is not None else m.group(4))
+        hits = [
+            ep for ep in episodes
+            if int(ep.get("seasonNumber") or 0) == season and int(ep.get("episodeNumber") or 0) == ep_num
+        ]
+        if hits:
+            return hits
+    # 2. Standalone E01 / Ep 1 / Episode 1 with Season folder or single-season series
+    m_ep = _TV_STANDALONE_EP_RE.search(fname)
+    if m_ep:
+        ep_num = int(next(g for g in m_ep.groups() if g is not None))
+        target_season = None
+        parent = os.path.basename(os.path.dirname(path))
+        sm = _SEASON_DIR_RE.search(parent)
+        if sm:
+            target_season = int(sm.group(1))
+        else:
+            reg_seasons = {
+                int(ep.get("seasonNumber") or 0)
+                for ep in episodes
+                if int(ep.get("seasonNumber") or 0) > 0
+            }
+            if reg_seasons == {1}:
+                target_season = 1
+        if target_season is not None:
+            hits = [
+                ep for ep in episodes
+                if int(ep.get("seasonNumber") or 0) == target_season
+                and int(ep.get("episodeNumber") or 0) == ep_num
+            ]
+            if len(hits) == 1:
+                return hits
+    # 3. Normalized episode title match (diacritic-folded, keeping articles)
+    stem = os.path.splitext(fname)[0]
+    cleaned = re.sub(r"[._]+", " ", stem)
+    cleaned = _RELEASE_TAG_RE.sub("", cleaned)
+    cleaned = _TV_SXEX_RE.sub(" ", cleaned)
+    cleaned = _TV_STANDALONE_EP_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\((?:19\d{2}|20\d{2})\)", " ", cleaned)
+    cleaned = _YEAR_RE.sub(" ", cleaned)
+    norm_stem = _norm_ep_text(cleaned)
+    if not norm_stem:
+        return []
+    # Priority A: exact normalized title match
+    exact = [ep for ep in episodes if _norm_ep_text(ep.get("title") or "") == norm_stem]
+    if len(exact) == 1:
+        return exact
+    # Priority B: strip leading "Data N:" / "Part N:" / "Chapter N:" and match exact or word-bounded substring
+    padded_stem = " %s " % norm_stem
+    exact_stripped = []
+    contained = []
+    for ep in episodes:
+        raw_t = str(ep.get("title") or "")
+        stripped_t = _EP_PREFIX_RE.sub("", raw_t).strip()
+        ep_norm = _norm_ep_text(stripped_t)
+        if not ep_norm:
+            continue
+        if ep_norm == norm_stem:
+            exact_stripped.append(ep)
+        elif len(ep_norm) >= 6 and (" %s " % ep_norm) in padded_stem:
+            contained.append((len(ep_norm), ep))
+    if len(exact_stripped) == 1:
+        return exact_stripped
+    if contained:
+        contained.sort(key=lambda pair: -pair[0])
+        best_len = contained[0][0]
+        top = [ep for ln, ep in contained if ln == best_len]
+        if len(top) == 1:
+            return top
+    return []
+
+
+def _prepare_sonarr_import_item(chosen: Dict, path: str, series_id: int, ep_ids: List[int]) -> Dict[str, Any]:
+    quality = chosen.get("quality")
+    q_id = ((quality or {}).get("quality") or {}).get("id") if isinstance(quality, dict) else None
+    if not quality or not q_id:
+        quality = _infer_quality(path, for_sonarr=True)
+    languages = chosen.get("languages") or [{"id": 1, "name": "English"}]
+    return {
+        "path": chosen.get("path") or path,
+        "seriesId": series_id,
+        "episodeIds": sorted(ep_ids),
+        "quality": quality,
+        "languages": languages,
+        "releaseGroup": chosen.get("releaseGroup") or "",
+        "downloadId": chosen.get("downloadId") or "",
+        "indexerFlags": chosen.get("indexerFlags") or 0,
+    }
+
+
+def _import_unmatched_episodes_in_folder(cfg, sonarr: Sonarr, series_id: int, folder: str) -> int:
+    """Import episode files in `folder` that Sonarr's rescan didn't automatically link."""
+    all_eps = []
+    ep_deadline = time.monotonic() + min(5.0, float(IMPORT_WAIT_SECONDS))
+    while True:
+        try:
+            all_eps = sonarr.episodes(series_id) or []
+        except Exception:
+            all_eps = []
+        remaining = ep_deadline - time.monotonic()
+        if all_eps or remaining <= 0:
+            break
+        time.sleep(min(float(IMPORT_POLL_SECONDS), max(0.05, remaining)))
+    if not all_eps:
+        return 0
+    try:
+        candidates = sonarr.manual_import(folder, series_id) or []
+    except Exception:
+        return 0
+    claimed_ep_ids = set()
+    batch: List[Dict[str, Any]] = []
+    for cand in candidates:
+        cand_path = match.norm_path(cand.get("path") or "")
+        if not cand_path or not os.path.isfile(cand_path):
+            continue
+        episodes = list(cand.get("episodes") or [])
+        if not episodes:
+            episodes = _match_sonarr_episodes(cand_path, all_eps)
+        if not episodes:
+            continue
+        if any(ep.get("hasFile") or int(ep.get("episodeFileId") or 0) > 0 for ep in episodes):
+            continue
+        ep_ids = [int(ep["id"]) for ep in episodes if ep.get("id") is not None]
+        if not ep_ids or any(eid in claimed_ep_ids for eid in ep_ids):
+            continue
+        blocking = _blocking_sonarr_rejections(cand.get("rejections"))
+        if blocking:
+            continue
+        claimed_ep_ids.update(ep_ids)
+        _drop_torrent_keep_file(cfg, cand_path)
+        batch.append(_prepare_sonarr_import_item(cand, cand_path, series_id, ep_ids))
+    if not batch:
+        return 0
+    sonarr.manual_import_files(batch)
+    return len(batch)
+
+
+def _blocking_sonarr_rejections(rejections) -> List[str]:
+    blocking = []
+    for rej in rejections or []:
+        reason = rej.get("reason") if isinstance(rej, dict) else str(rej)
+        text = str(reason or "").strip()
+        if not text:
+            continue
+        low = text.lower()
+        if "unable to parse" in low or "episode" in low and "match" in low or "unknown series" in low:
+            continue
+        blocking.append(text)
+    return blocking
+
+
 def _apply_tv(cfg, item, path) -> Dict[str, Any]:
     group = item.get("group")
     folder = path if os.path.isdir(path) else os.path.dirname(path)
@@ -707,8 +926,11 @@ def _apply_tv(cfg, item, path) -> Dict[str, Any]:
         sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
         sonarr.rescan(series_id)
         if item.get("section_id"):
-            _scan_plex(cfg, item.get("section_id"), folder)
-        deadline = time.monotonic() + float(IMPORT_WAIT_SECONDS)
+            try:
+                _scan_plex(cfg, item.get("section_id"), folder)
+            except Exception:
+                pass
+        first_deadline = time.monotonic() + min(4.0, float(IMPORT_WAIT_SECONDS))
         while True:
             try:
                 ep_files = sonarr.episode_files(series_id) or []
@@ -716,10 +938,29 @@ def _apply_tv(cfg, item, path) -> Dict[str, Any]:
                     return _result(item, "Fixed", "Sonarr has the files.")
             except Exception:
                 pass
-            remaining = deadline - time.monotonic()
+            remaining = first_deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(float(IMPORT_POLL_SECONDS), remaining))
+        imported = _import_unmatched_episodes_in_folder(cfg, sonarr, series_id, folder)
+        if imported > 0:
+            deadline = time.monotonic() + float(IMPORT_WAIT_SECONDS)
+            while True:
+                try:
+                    ep_files = sonarr.episode_files(series_id) or []
+                    if ep_files:
+                        if item.get("section_id"):
+                            try:
+                                _scan_plex(cfg, item.get("section_id"), folder)
+                            except Exception:
+                                pass
+                        return _result(item, "Fixed", "Sonarr has the files.")
+                except Exception:
+                    pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(float(IMPORT_POLL_SECONDS), remaining))
         return _result(item, "Needs attention", "Sonarr rescan requested. The next sync checks that Sonarr sees the files.", pending=True)
     return _result(item, "Failed", "Unknown fix.")
 
@@ -736,30 +977,48 @@ def _import_episode(cfg, item, path) -> Dict[str, Any]:
     chosen = _pick_candidate(candidates, path)
     if chosen is None:
         return _result(item, "Needs attention", "Sonarr has no matching episode for this file.")
-    episodes = chosen.get("episodes") or []
-    if not episodes:
-        return _result(item, "Needs attention", "Sonarr has no matching episode for this file.")
-    rejections = chosen.get("rejections") or []
-    if rejections:
-        reason = rejections[0].get("reason") if isinstance(rejections[0], dict) else str(rejections[0])
-        return _result(item, "Needs attention", reason or "Sonarr rejected this file.")
+    episodes = list(chosen.get("episodes") or [])
+    if episodes:
+        rejections = chosen.get("rejections") or []
+        if rejections:
+            reason = rejections[0].get("reason") if isinstance(rejections[0], dict) else str(rejections[0])
+            return _result(item, "Needs attention", reason or "Sonarr rejected this file.")
+    else:
+        all_eps = sonarr.episodes(series_id) if hasattr(sonarr, "episodes") else []
+        episodes = _match_sonarr_episodes(path, all_eps)
+        if not episodes:
+            return _result(item, "Needs attention", "Sonarr has no matching episode for this file.")
+        for ep in episodes:
+            if ep.get("hasFile") or int(ep.get("episodeFileId") or 0) > 0:
+                return _result(
+                    item,
+                    "Needs attention",
+                    "Duplicate of S%02dE%02d (%s), which Sonarr already tracks." % (
+                        int(ep.get("seasonNumber") or 0),
+                        int(ep.get("episodeNumber") or 0),
+                        ep.get("title") or "episode",
+                    ),
+                )
+        blocking = _blocking_sonarr_rejections(chosen.get("rejections"))
+        if blocking:
+            return _result(item, "Needs attention", blocking[0])
     target_ep_ids = {int(ep.get("id")) for ep in episodes if ep.get("id") is not None}
+    if not target_ep_ids:
+        return _result(item, "Needs attention", "Sonarr has no matching episode for this file.")
     _drop_torrent_keep_file(cfg, path)
-    sonarr.manual_import_files([{
-        "path": chosen.get("path") or path,
-        "seriesId": series_id,
-        "episodeIds": sorted(target_ep_ids),
-        "quality": chosen.get("quality"),
-        "languages": chosen.get("languages") or [],
-        "releaseGroup": chosen.get("releaseGroup") or "",
-        "downloadId": chosen.get("downloadId") or "",
-        "indexerFlags": chosen.get("indexerFlags") or 0,
-    }])
+    sonarr.manual_import_files([
+        _prepare_sonarr_import_item(chosen, path, series_id, sorted(target_ep_ids))
+    ])
     deadline = time.monotonic() + float(IMPORT_WAIT_SECONDS)
-    while time.monotonic() < deadline:
+    while True:
         try:
             ep_files = sonarr.episode_files(series_id) or []
             if any(match.norm_path(f.get("path") or "") == match.norm_path(path) for f in ep_files):
+                if item.get("section_id"):
+                    try:
+                        _scan_plex(cfg, item.get("section_id"), folder)
+                    except Exception:
+                        pass
                 return _result(item, "Fixed", "Sonarr has the file.")
         except Exception:
             pass
@@ -767,10 +1026,18 @@ def _import_episode(cfg, item, path) -> Dict[str, Any]:
             try:
                 eps = sonarr.episodes(series_id) or []
                 if any(int(ep.get("id") or 0) in target_ep_ids and (ep.get("hasFile") or int(ep.get("episodeFileId") or 0) > 0) for ep in eps):
+                    if item.get("section_id"):
+                        try:
+                            _scan_plex(cfg, item.get("section_id"), folder)
+                        except Exception:
+                            pass
                     return _result(item, "Fixed", "Sonarr has the file.")
             except Exception:
                 pass
-        time.sleep(min(float(IMPORT_POLL_SECONDS), max(0.05, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(float(IMPORT_POLL_SECONDS), max(0.05, remaining)))
     return _result(item, "Needs attention", "The import was sent; Sonarr is still processing it.", pending=True)
 
 
@@ -911,19 +1178,53 @@ def _radarr_root_paths(radarr: Radarr) -> set:
     return {match.norm_path(row.get("path") or "") for row in rows if isinstance(row, dict) and row.get("path")}
 
 
-def _fallback_movie_candidate(path: str) -> Dict[str, Any]:
-    lower = os.path.basename(path).lower()
-    if "2160p" in lower or "4k" in lower:
-        quality = {"id": 19, "name": "Bluray-2160p", "source": "bluray", "resolution": 2160}
+def _infer_quality(path: str, for_sonarr: bool = False) -> Dict[str, Any]:
+    lower = os.path.basename(str(path or "")).lower()
+    web_src = "web" if for_sonarr else "webdl"
+    webrip_src = "webRip" if for_sonarr else "webrip"
+    if "2160p" in lower or "4k" in lower or "uhd" in lower:
+        if "web" in lower:
+            quality = {"id": 18, "name": "WEBDL-2160p", "source": web_src, "resolution": 2160}
+        else:
+            quality = {"id": 19, "name": "Bluray-2160p", "source": "bluray", "resolution": 2160}
     elif "1080p" in lower:
-        quality = {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080}
+        if "webrip" in lower:
+            quality = {"id": 15, "name": "WEBRip-1080p", "source": webrip_src, "resolution": 1080}
+        elif "web" in lower:
+            quality = {"id": 3, "name": "WEBDL-1080p", "source": web_src, "resolution": 1080}
+        else:
+            quality = {"id": 7, "name": "Bluray-1080p", "source": "bluray", "resolution": 1080}
     elif "720p" in lower:
-        quality = {"id": 6, "name": "Bluray-720p", "source": "bluray", "resolution": 720}
+        if "webrip" in lower:
+            quality = {"id": 14, "name": "WEBRip-720p", "source": webrip_src, "resolution": 720}
+        elif "web" in lower:
+            quality = {"id": 5, "name": "WEBDL-720p", "source": web_src, "resolution": 720}
+        else:
+            quality = {"id": 6, "name": "Bluray-720p", "source": "bluray", "resolution": 720}
+    elif any(tag in lower for tag in ("dvd", "576p", "480p", "bdrip", "brrip")):
+        quality = {"id": 2, "name": "DVD", "source": "dvd", "resolution": 480 if for_sonarr else 0}
     else:
-        quality = {"id": 0, "name": "Unknown", "source": "unknown", "resolution": 0}
+        quality = {"id": 1, "name": "SDTV", "source": "television" if for_sonarr else "tv", "resolution": 480}
+    return {"quality": quality, "revision": {"version": 1, "real": 0}}
+
+
+def _blocking_radarr_rejections(rejections, has_movie_id: bool) -> List[str]:
+    blocking = []
+    for rej in rejections or []:
+        reason = rej.get("reason") if isinstance(rej, dict) else str(rej)
+        text = str(reason or "").strip()
+        if not text:
+            continue
+        if has_movie_id and text.lower() in ("unknown movie", "unable to parse file"):
+            continue
+        blocking.append(text)
+    return blocking
+
+
+def _fallback_movie_candidate(path: str) -> Dict[str, Any]:
     return {
         "path": path,
-        "quality": {"quality": quality, "revision": {"version": 1, "real": 0}},
+        "quality": _infer_quality(path, for_sonarr=False),
         "languages": [{"id": 1, "name": "English"}],
         "releaseGroup": "",
         "downloadId": "",
@@ -951,20 +1252,37 @@ def _import_existing(cfg, item, path, movie_id: int) -> Dict[str, Any]:
             chosen = _pick_candidate(candidates, path)
     if chosen is None:
         return _result(item, "Needs attention", "Radarr did not offer this file for import.")
-    rejections = chosen.get("rejections") or []
-    if rejections:
-        reason = rejections[0].get("reason") if isinstance(rejections[0], dict) else str(rejections[0])
-        return _result(item, "Needs attention", reason or "Radarr rejected this file.")
+    blocking = _blocking_radarr_rejections(chosen.get("rejections"), has_movie_id=movie_id > 0)
+    if blocking:
+        return _result(item, "Needs attention", blocking[0] or "Radarr rejected this file.")
+    chosen = dict(chosen)
+    quality = chosen.get("quality")
+    q_id = ((quality or {}).get("quality") or {}).get("id") if isinstance(quality, dict) else None
+    if not quality or not q_id:
+        chosen["quality"] = _infer_quality(path, for_sonarr=False)
+    if not chosen.get("languages"):
+        chosen["languages"] = [{"id": 1, "name": "English"}]
     _drop_torrent_keep_file(cfg, path)
     radarr.manual_import_files([_import_body(chosen, movie_id)])
     movie = radarr.movie(movie_id)
     new_path = ((movie.get("movieFile") or {}).get("path")) or ""
     old_dir = os.path.dirname(path)
     new_dir = os.path.dirname(new_path) if new_path else (movie.get("path") or "")
-    if item.get("section_id"):
-        _scan_plex(cfg, item.get("section_id"), old_dir)
-        if new_dir and match.norm_path(new_dir) != match.norm_path(old_dir):
-            _scan_plex(cfg, item.get("section_id"), new_dir)
+    old_section = item.get("section_id")
+    target_section = item.get("movie_section_id") or old_section
+    if old_section:
+        try:
+            _scan_plex(cfg, old_section, old_dir)
+        except Exception:
+            pass
+    if target_section and new_dir and (
+        match.norm_path(new_dir) != match.norm_path(old_dir)
+        or str(target_section) != str(old_section or "")
+    ):
+        try:
+            _scan_plex(cfg, target_section, new_dir)
+        except Exception:
+            pass
     deadline = time.monotonic() + float(IMPORT_WAIT_SECONDS)
     while not movie.get("hasFile") and time.monotonic() < deadline:
         time.sleep(min(float(IMPORT_POLL_SECONDS), max(0.05, deadline - time.monotonic())))
@@ -1136,9 +1454,11 @@ def _result(item, status, detail, pending: bool = False) -> Dict[str, Any]:
 def _fix_missing_plex(cfg, item, path: str, folder: str) -> Dict[str, Any]:
     section_id = item.get("section_id")
     _scan_plex(cfg, section_id, folder)
+    unnumbered_tv = item.get("media") == "tv" and not _has_tv_episode_numbering(path)
+    wait_seconds = float(PLEX_UNNUMBERED_TV_WAIT_SECONDS if unnumbered_tv else PLEX_SCAN_WAIT_SECONDS)
     url, token = plex_access(cfg)
     if url and token and section_id:
-        deadline = time.monotonic() + float(PLEX_SCAN_WAIT_SECONDS)
+        deadline = time.monotonic() + wait_seconds
         title = str(item.get("show_title") or item.get("title") or "")
         delay = float(PLEX_SCAN_POLL_SECONDS)
         while True:
@@ -1152,6 +1472,12 @@ def _fix_missing_plex(cfg, item, path: str, folder: str) -> Dict[str, Any]:
                 break
             time.sleep(min(delay, remaining))
             delay = min(delay * 1.5, 16.0)
+    if unnumbered_tv:
+        return _result(
+            item,
+            "Needs attention",
+            "Plex’s TV scanner skipped this file because the filename has no SxxExx episode number. Rename it or ignore it here.",
+        )
     return _result(item, "Needs attention", "Plex is rescanning; this will clear after the next refresh.", pending=True)
 
 
@@ -1221,6 +1547,27 @@ def _files_for_movie(movie, catalog, untracked, mappings, is_present=None):
 
 def _same_film(movie, item, mappings) -> bool:
     return bool(_match_confidence(movie, item, mappings))
+
+
+def _could_be_same_film(movie, item) -> bool:
+    movie_id_map: Dict[str, str] = {}
+    if movie.get("tmdbId"):
+        movie_id_map["tmdb"] = str(movie.get("tmdbId"))
+    if movie.get("imdbId"):
+        movie_id_map["imdb"] = str(movie.get("imdbId")).lower()
+    item_id_map = match.guids_from_metadata(item)
+    for kind in set(movie_id_map) & set(item_id_map):
+        if movie_id_map[kind] != item_id_map[kind]:
+            return False
+    myear = movie.get("year")
+    iyear = item.get("year")
+    if myear not in (None, "", 0, "0") and iyear not in (None, "", 0, "0"):
+        try:
+            if abs(int(myear) - int(iyear)) > 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
 
 
 def _match_confidence(movie, item, mappings) -> str:
@@ -1404,13 +1751,18 @@ def _poster_from_images(images) -> str:
     return ""
 
 
+def _norm_lookup_title(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    return match.norm_title(folded)
+
+
 def _confident_movie_match(cleaned_title: str, year: int, candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    want = match.norm_title(cleaned_title)
+    want = _norm_lookup_title(cleaned_title)
     if not want:
         return None
     hits = []
     for cand in candidates:
-        if match.norm_title(cand.get("title") or "") != want:
+        if _norm_lookup_title(cand.get("title") or "") != want:
             continue
         cy = int(cand.get("year") or 0)
         if year and cy and abs(cy - year) > 1:
@@ -1423,6 +1775,30 @@ def _confident_movie_match(cleaned_title: str, year: int, candidates: List[Dict[
         if len(exact) == 1:
             return exact[0]
     return None
+
+
+def _confident_tv_match(cleaned_title: str, year: int, candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    want = _norm_lookup_title(cleaned_title)
+    if not want:
+        return None
+    try:
+        want_year = int(year or 0)
+    except (TypeError, ValueError):
+        want_year = 0
+    all_title_hits = [
+        cand for cand in (candidates or [])
+        if _norm_lookup_title(cand.get("title") or "") == want
+    ]
+    if len(all_title_hits) != 1:
+        return None
+    cand = all_title_hits[0]
+    try:
+        cy = int(cand.get("year") or 0)
+    except (TypeError, ValueError):
+        cy = 0
+    if want_year and cy and abs(cy - want_year) > 1:
+        return None
+    return cand
 
 
 def _rank_tv_candidates(cleaned_title: str, year: int, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1509,9 +1885,34 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
                 "overview": str(row.get("overview") or "")[:180],
             })
         cands = _rank_tv_candidates(cleaned, yr, cands)
-        return {"query": term, "media": "tv", "candidates": cands[:6], "confident": None}
+        confident = _confident_tv_match(cleaned, yr, cands)
+        return {"query": term, "media": "tv", "candidates": cands[:6], "confident": confident}
 
     radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
+    imdb_id = ""
+    if not query:
+        imdb_id = match.guids_from_metadata(item).get("imdb") or ""
+    if imdb_id:
+        imdb_rows = radarr.lookup("imdb:%s" % imdb_id) or []
+        for row in imdb_rows:
+            tmdb_id = row.get("tmdbId")
+            row_imdb = str(row.get("imdbId") or "").lower()
+            if tmdb_id and row_imdb == imdb_id.lower():
+                row_year = int(row.get("year") or 0)
+                cand = {
+                    "tmdb_id": str(tmdb_id),
+                    "title": _strip_trailing_year(str(row.get("title") or ""), row_year),
+                    "year": row_year,
+                    "poster": _poster_from_images(row.get("images")),
+                    "overview": str(row.get("overview") or "")[:180],
+                }
+                return {
+                    "query": "imdb:%s" % imdb_id,
+                    "media": "movie",
+                    "candidates": [cand],
+                    "confident": cand,
+                    "imdb_checked": True,
+                }
     raw = radarr.lookup(term) if term else []
     if not raw and yr and cleaned != term:
         raw = radarr.lookup(cleaned)
@@ -1529,7 +1930,13 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
             "overview": str(row.get("overview") or "")[:180],
         })
     confident = _confident_movie_match(cleaned, yr, cands)
-    return {"query": term, "media": "movie", "candidates": cands[:6], "confident": confident}
+    return {
+        "query": term,
+        "media": "movie",
+        "candidates": cands[:6],
+        "confident": confident,
+        "imdb_checked": True,
+    }
 
 
 def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int = 60,
@@ -1548,8 +1955,16 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
             if not warning:
                 continue
             item_id = str(item.get("id") or "")
+            is_movie_no_tmdb = item.get("media") != "tv" and "no TMDb id" in warning
+            is_tv_title_only = item.get("media") == "tv" and "Matched by title only" in warning
+            if not is_movie_no_tmdb and not is_tv_title_only:
+                continue
+            has_imdb = bool(is_movie_no_tmdb and match.guids_from_metadata(item).get("imdb"))
             cached = cache.get(item_id)
-            if cached and (now - int(cached.get("ts") or 0)) < 7 * 86400:
+            cache_fresh = bool(cached and (now - int(cached.get("ts") or 0)) < 7 * 86400)
+            if cache_fresh and has_imdb and not cached.get("imdb_checked"):
+                cache_fresh = False
+            if cache_fresh:
                 res = cached
             elif lookups < max_lookups and time.monotonic() < deadline:
                 try:
@@ -1563,6 +1978,7 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
             else:
                 continue
             cands = list(res.get("candidates") or [])
+            confident = res.get("confident")
             if item.get("media") == "tv":
                 cleaned, yr = clean_lookup_term(
                     item.get("title") or "",
@@ -1570,12 +1986,13 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
                     str(item.get("path") or ""),
                 )
                 cands = _rank_tv_candidates(cleaned, yr, cands)
+                if "confident" not in res and cands:
+                    confident = _confident_tv_match(cleaned, yr, cands)
             else:
                 cands = _normalize_candidate_titles(cands)
-            confident = res.get("confident")
             if confident and isinstance(confident, dict):
                 confident = _normalize_candidate_titles([confident])[0]
-            if item.get("media") != "tv" and "no TMDb id" in warning:
+            if is_movie_no_tmdb:
                 if confident and confident.get("tmdb_id"):
                     item["tmdb_id"] = str(confident["tmdb_id"])
                     item["warning"] = ""
@@ -1592,8 +2009,16 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
                     item["candidates"] = []
                     item["warning_kind"] = "no_match"
                     item["needs_decision"] = True
-            elif item.get("media") == "tv" and "Matched by title only" in warning:
-                if cands:
+            elif is_tv_title_only:
+                if confident and confident.get("tvdb_id"):
+                    item["tvdb_id"] = str(confident["tvdb_id"])
+                    item["warning"] = ""
+                    item["ambiguous"] = False
+                    item["selectable"] = True
+                    item["warning_kind"] = ""
+                    item["needs_decision"] = False
+                    item["auto_matched"] = True
+                elif cands:
                     item["candidates"] = cands[:5]
                     item["warning_kind"] = "confirm_show"
                     item["needs_decision"] = False
@@ -1617,6 +2042,10 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
 def classify_item_warning(item: Dict[str, Any]) -> None:
     """Ensure warning_kind and needs_decision are set even on pre-enriched snapshots."""
     if item.get("warning_kind"):
+        if item.get("warning_kind") == "unscannable_tv":
+            item["selectable"] = True
+            item["ambiguous"] = False
+            item.setdefault("needs_decision", False)
         return
     warning = str(item.get("warning") or "")
     if not warning:
@@ -1628,6 +2057,11 @@ def classify_item_warning(item: Dict[str, Any]) -> None:
         item.setdefault("needs_decision", False)
     elif item.get("media") != "tv" and "no TMDb id" in warning:
         item["warning_kind"] = "choose_movie"
+        item.setdefault("needs_decision", False)
+    elif item.get("media") == "tv" and ("SxxExx" in warning or "TV scanner skips" in warning):
+        item["warning_kind"] = "unscannable_tv"
+        item["selectable"] = True
+        item["ambiguous"] = False
         item.setdefault("needs_decision", False)
     else:
         item["warning_kind"] = "review"

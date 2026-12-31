@@ -131,6 +131,11 @@
             <p class="card-sub" data-picker-loading>Looking up matches…</p>
           {% endif %}
         </div>
+        {% else %}
+        {% if item.warning %}<p class="fix-detail-warn">{{ item.warning }}</p>{% endif %}
+        <div class="fix-detail-actions">
+          <button type="button" class="btn btn-small btn-quiet" data-fix-ignore="{{ item.id }}">Ignore</button>
+        </div>
         {% endif %}
       </div>
     </li>
@@ -208,7 +213,10 @@
      data-run="{{ url_for('preview.api_fixes_run') }}"
      data-status="{{ url_for('preview.api_fixes_status') }}">
   <p aria-live="polite"><strong data-fix-dock-label></strong></p>
-  <button type="button" class="btn btn-primary" data-fix-run>Fix</button>
+  <div class="dock-actions">
+    <button type="button" class="btn btn-quiet" data-fix-dock-ignore>Ignore</button>
+    <button type="button" class="btn btn-primary" data-fix-run>Fix</button>
+  </div>
 </div>
 </div>
 {% endblock %}

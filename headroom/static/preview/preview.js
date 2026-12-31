@@ -3481,6 +3481,60 @@
         }
         return;
       }
+      function appendIgnoredRow(id, title, path, groupLabel) {
+        var ignBox = $("[data-fix-ignored]");
+        var ignList = $("[data-fix-ignored-list]");
+        if (!ignBox || !ignList) return;
+        if ($('.fix-ignored-row[data-ignored-id="' + CSS.escape(id) + '"]', ignList)) return;
+        ignBox.hidden = false;
+        var li = document.createElement("li");
+        li.className = "row fix-ignored-row";
+        li.setAttribute("data-ignored-id", id);
+        var subText = (groupLabel && path) ? (groupLabel + " · " + path) : (groupLabel || path || "");
+        li.innerHTML = '<span class="row-text"><span class="row-title">' + escapeHtml(title) + '</span>' +
+          (subText ? '<span class="row-sub">' + escapeHtml(subText) + '</span>' : '') + '</span>' +
+          '<button type="button" class="btn btn-small btn-quiet" data-fix-unignore="' + escapeHtml(id) + '">Un-ignore</button>';
+        ignList.appendChild(li);
+        var cnt = $("[data-ignored-count]");
+        if (cnt) cnt.textContent = String($$(".fix-ignored-row", ignList).length);
+      }
+      var dockIgnoreBtn = ev.target.closest("[data-fix-dock-ignore]");
+      if (dockIgnoreBtn) {
+        var ids = selected().filter(Boolean);
+        if (!ids.length) return;
+        dockIgnoreBtn.disabled = true;
+        send(apiUrl("data-ignore"), { ids: ids, ignored: true }).then(function (data) {
+          dockIgnoreBtn.disabled = false;
+          if (!data._ok) {
+            showToast(data.error || "Couldn’t ignore selected items.");
+            return;
+          }
+          var metaById = {};
+          (data.items || []).forEach(function (it) { if (it && it.id) metaById[it.id] = it; });
+          var touchedGroups = {};
+          ids.forEach(function (id) {
+            var row = $('.fix-item[data-id="' + CSS.escape(id) + '"]');
+            var title = (metaById[id] && metaById[id].title) || (row ? (row.getAttribute("data-title") || id) : id);
+            var gKey = row ? (row.getAttribute("data-group") || "") : "";
+            var path = (metaById[id] && metaById[id].path) || (row ? (row.getAttribute("data-path") || "") : "");
+            var gLabel = (metaById[id] && metaById[id].group_label) || "";
+            if (row) {
+              row.classList.add("is-removed");
+              row.remove();
+              if (gKey) touchedGroups[gKey] = true;
+            }
+            appendIgnoredRow(id, title, path, gLabel);
+          });
+          Object.keys(touchedGroups).forEach(function (gk) { recalcGroupCounts(gk); });
+          if (typeof data.fixable === "number") updateNavBadge(data.fixable);
+          refresh();
+          showToast("Ignored " + ids.length + " item" + (ids.length === 1 ? "" : "s"));
+        }).catch(function () {
+          dockIgnoreBtn.disabled = false;
+          showToast("Couldn’t ignore selected items.");
+        });
+        return;
+      }
       var ignoreBtn = ev.target.closest("[data-fix-ignore]");
       if (ignoreBtn) {
         var id = ignoreBtn.getAttribute("data-fix-ignore");
@@ -3495,25 +3549,13 @@
             showToast(data.error || "Couldn’t ignore item.");
             return;
           }
+          var meta = (data.items && data.items[0]) || {};
           if (row) {
             row.classList.add("is-removed");
             row.remove();
             if (gKey) recalcGroupCounts(gKey);
           }
-          var ignBox = $("[data-fix-ignored]");
-          var ignList = $("[data-fix-ignored-list]");
-          if (ignBox && ignList) {
-            ignBox.hidden = false;
-            var li = document.createElement("li");
-            li.className = "row fix-ignored-row";
-            li.setAttribute("data-ignored-id", id);
-            li.innerHTML = '<span class="row-text"><span class="row-title">' + escapeHtml(title) + '</span>' +
-              (path ? '<span class="row-sub">' + escapeHtml(path) + '</span>' : '') + '</span>' +
-              '<button type="button" class="btn btn-small btn-quiet" data-fix-unignore="' + escapeHtml(id) + '">Un-ignore</button>';
-            ignList.appendChild(li);
-            var cnt = $("[data-ignored-count]");
-            if (cnt) cnt.textContent = String($$(".fix-ignored-row", ignList).length);
-          }
+          appendIgnoredRow(id, meta.title || title, meta.path || path, meta.group_label || "");
           if (typeof data.fixable === "number") updateNavBadge(data.fixable);
           refresh();
           showToast("Ignored " + title);

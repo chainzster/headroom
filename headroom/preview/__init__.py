@@ -1370,44 +1370,68 @@ def api_fixes_ignore():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
     body = _json_dict()
-    item_id = str(body.get("id") or "").strip()
+    raw_ids = body.get("ids")
+    ids: List[str] = []
+    if isinstance(raw_ids, list):
+        for entry in raw_ids:
+            text = str(entry or "").strip()
+            if text and text not in ids:
+                ids.append(text)
+    single_id = str(body.get("id") or "").strip()
+    if single_id and single_id not in ids:
+        ids.append(single_id)
     ignored = bool(body.get("ignored", True))
-    if not item_id:
+    if not ids:
         return jsonify({"error": "id is required"}), 400
     mode, error = _prepare()
     if error and mode == "live":
         return jsonify({"error": error}), 502
     data = model.page_data()
+    items_out: List[Dict[str, Any]] = []
     if ignored:
         all_found = _library_fixes(mode, data, include_ignored=True)
-        target = None
+        by_id: Dict[str, Dict[str, Any]] = {}
         for grp in all_found.get("groups") or []:
+            g_key = grp.get("key") or ""
+            g_label = grp.get("label") or fixes.GROUP_LABEL.get(g_key, g_key)
             for it in grp.get("items") or []:
-                if it.get("id") == item_id:
-                    target = it
-                    break
-        meta = {
-            "id": item_id,
-            "title": (target or {}).get("title") or str(body.get("title") or item_id),
-            "year": (target or {}).get("year") or 0,
-            "path": (target or {}).get("path") or "",
-            "group": (target or {}).get("group") or "",
-            "media": (target or {}).get("media") or "movie",
-            "ignored_at": int(model.clock()),
-        }
-        if mode != "live":
-            fixes._FIXTURE_IGNORED[item_id] = meta
-        elif _store() is not None:
-            _store().set_fix_ignored(item_id, meta)
+                iid = str(it.get("id") or "")
+                if iid:
+                    row = dict(it)
+                    row.setdefault("group", g_key)
+                    row.setdefault("group_label", g_label)
+                    by_id[iid] = row
+        now_ts = int(model.clock())
+        for item_id in ids:
+            target = by_id.get(item_id) or {}
+            g_key = str(target.get("group") or "")
+            meta = {
+                "id": item_id,
+                "title": target.get("title") or (str(body.get("title") or item_id) if len(ids) == 1 else item_id),
+                "year": target.get("year") or 0,
+                "path": target.get("path") or "",
+                "group": g_key,
+                "group_label": target.get("group_label") or fixes.GROUP_LABEL.get(g_key, g_key),
+                "media": target.get("media") or "movie",
+                "ignored_at": now_ts,
+            }
+            if mode != "live":
+                fixes._FIXTURE_IGNORED[item_id] = meta
+            elif _store() is not None:
+                _store().set_fix_ignored(item_id, meta)
+            items_out.append(meta)
     else:
-        if mode != "live":
-            fixes._FIXTURE_IGNORED.pop(item_id, None)
-        elif _store() is not None:
-            _store().set_fix_ignored(item_id, None)
+        for item_id in ids:
+            if mode != "live":
+                fixes._FIXTURE_IGNORED.pop(item_id, None)
+            elif _store() is not None:
+                _store().set_fix_ignored(item_id, None)
     found = _library_fixes(mode, data)
     return jsonify({
         "ok": True,
-        "id": item_id,
+        "id": ids[0],
+        "ids": ids,
+        "items": items_out,
         "ignored": ignored,
         "fixable": int(found.get("fixable") or 0),
         "count": int(found.get("count") or 0),

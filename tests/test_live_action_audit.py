@@ -628,6 +628,9 @@ def test_full_path_hash_ids_prevent_fix_and_tvcopy_collisions(tmp_path):
 
 @pytest.mark.parametrize("sonarr_mode", ["v3", "v4"])
 def test_end_to_end_action_audit(tmp_path, sonarr_mode, caplog, monkeypatch):
+    monkeypatch.setattr(fixes, "IMPORT_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(fixes, "IMPORT_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(fixes, "PLEX_SCAN_WAIT_SECONDS", 0.2)
     monkeypatch.setattr(removal, "_sync_after_delete", lambda cfg, store: None)
     monkeypatch.setattr(library, "start_warm", lambda *a, **kw: None)
     monkeypatch.setattr(library, "mark_dirty", lambda *a, **kw: None)
