@@ -654,21 +654,54 @@ class Store:
             "view": None, "has_payloads": 0, "poster_index": None,
         }
 
+    _LIBRARY_STATE_COLS = frozenset({
+        "synced_at", "full_at", "kind", "calls", "duration", "error", "failures",
+        "next_at", "refresh_at", "hourly_at", "library_at", "daily_day",
+        "movie_count", "movie_bytes", "series_count", "series_bytes",
+        "history_latest", "dirty", "history_cursor", "history_complete",
+        "history_max_id", "history_source", "plex_source", "view", "has_payloads",
+    })
+    _LIBRARY_INT_COLS = frozenset({
+        "failures", "history_cursor", "history_complete", "history_max_id", "has_payloads",
+    })
+
     def save_library_state(self, **fields) -> None:
+        # Serialize all JSON payloads and view outside self._lock so concurrent
+        # readers/writers (login, keep, swaps) never stall behind multi-MB dumps.
         blob_updates = {}
         for key in ("payloads", "movies", "series", "poster_index"):
             if key in fields:
                 blob_updates[key] = fields.pop(key)
-        # Auto-invalidate poster_index whenever library data changes unless explicitly supplied.
         if ("poster_index" not in blob_updates
                 and any(k in blob_updates for k in ("payloads", "movies", "series"))):
             blob_updates["poster_index"] = None
-        with self._lock:
-            with self._connect() as db:
-                current = self._read_meta_unlocked(db) or self._empty_library_state()
-                current.update(fields)
-                if "payloads" in blob_updates:
-                    current["has_payloads"] = 1 if blob_updates["payloads"] is not None else 0
+        serialized_blobs = {
+            key: (json.dumps(val) if val is not None else None)
+            for key, val in blob_updates.items()
+        }
+        meta_updates = {}
+        for key, val in fields.items():
+            if key not in self._LIBRARY_STATE_COLS:
+                continue
+            if key == "view":
+                meta_updates[key] = json.dumps(val) if val is not None else None
+            elif key in self._LIBRARY_INT_COLS:
+                meta_updates[key] = int(val or 0)
+            else:
+                meta_updates[key] = val
+        if "payloads" in blob_updates:
+            meta_updates["has_payloads"] = 1 if blob_updates["payloads"] is not None else 0
+
+        with self._lock, self._connect() as db:
+            exists = db.execute("SELECT 1 FROM library_state WHERE id = 1").fetchone()
+            if exists:
+                if meta_updates:
+                    cols = sorted(meta_updates.keys())
+                    sql = "UPDATE library_state SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = 1"
+                    db.execute(sql, [meta_updates[c] for c in cols])
+            else:
+                current = self._empty_library_state()
+                current.update(meta_updates)
                 db.execute(
                     "INSERT OR REPLACE INTO library_state "
                     "(id, payloads, movies, series, synced_at, full_at, kind, calls, "
@@ -689,34 +722,24 @@ class Store:
                         int(current.get("history_complete") or 0),
                         int(current.get("history_max_id") or 0),
                         current.get("history_source"), current.get("plex_source"),
-                        json.dumps(current["view"]) if current.get("view") is not None else None,
+                        current.get("view"),
                         int(current.get("has_payloads") or 0),
                     ),
                 )
-                if blob_updates:
-                    row = db.execute(
-                        "SELECT payloads, movies, series, poster_index FROM library_blobs WHERE id = 1"
-                    ).fetchone()
-                    stored = {
-                        "payloads": row[0] if row else None,
-                        "movies": row[1] if row else None,
-                        "series": row[2] if row else None,
-                        "poster_index": row[3] if row else None,
-                    }
-                    for key, value in blob_updates.items():
-                        stored[key] = json.dumps(value) if value is not None else None
-                    db.execute(
-                        "INSERT OR REPLACE INTO library_blobs "
-                        "(id, payloads, movies, series, poster_index) VALUES (1, ?, ?, ?, ?)",
-                        (stored["payloads"], stored["movies"], stored["series"], stored["poster_index"]),
-                    )
-                db.commit()
-                if blob_updates.get("payloads") is not None:
-                    try:
-                        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    except sqlite3.Error:
-                        pass
+            if serialized_blobs:
+                db.execute("INSERT OR IGNORE INTO library_blobs (id) VALUES (1)")
+                cols = [c for c in ("payloads", "movies", "series", "poster_index") if c in serialized_blobs]
+                sql = "UPDATE library_blobs SET " + ", ".join(f"{c} = ?" for c in cols) + " WHERE id = 1"
+                db.execute(sql, [serialized_blobs[c] for c in cols])
+            db.commit()
             self._clear_library_cache()
+
+        if blob_updates.get("payloads") is not None:
+            try:
+                with self._connect() as db:
+                    db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
 
     def plex_meta(self, rating_key: str) -> Optional[Dict]:
         with self._connect() as db:
@@ -937,11 +960,15 @@ class Store:
         return bool(row)
 
     def replace_item_watch(self, rows: Dict[str, List]) -> None:
+        encoded = [
+            (str(item_id), json.dumps(watchers))
+            for item_id, watchers in (rows or {}).items()
+        ]
         with self._lock, self._connect() as db:
             db.execute("DELETE FROM item_watch")
             db.executemany(
                 "INSERT INTO item_watch (item_id, json) VALUES (?, ?)",
-                ((str(item_id), json.dumps(watchers)) for item_id, watchers in (rows or {}).items()),
+                encoded,
             )
 
     def item_history(self, rating_key: str) -> Optional[Dict]:
@@ -955,19 +982,25 @@ class Store:
         return {"fetched_at": row[0], "rows": json.loads(row[1])}
 
     def save_item_history(self, rating_key: str, rows: List[Dict], fetched_at: Optional[int] = None) -> None:
+        encoded = json.dumps(rows)
+        stamp = int(fetched_at or time.time())
         with self._lock, self._connect() as db:
             db.execute(
                 "INSERT OR REPLACE INTO item_history (rating_key, fetched_at, json) VALUES (?, ?, ?)",
-                (str(rating_key), int(fetched_at or time.time()), json.dumps(rows)),
+                (str(rating_key), stamp, encoded),
             )
 
     def add_history(self, rows: List[Dict]) -> None:
         if not rows:
             return
+        encoded = [
+            (_history_id(row), int(row.get("date") or 0), json.dumps(row))
+            for row in rows
+        ]
         with self._lock, self._connect() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO plex_history (row_id, ts, json) VALUES (?, ?, ?)",
-                ((_history_id(row), int(row.get("date") or 0), json.dumps(row)) for row in rows),
+                encoded,
             )
 
     # -- directory scans ----------------------------------------------------

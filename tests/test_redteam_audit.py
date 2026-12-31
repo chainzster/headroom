@@ -530,3 +530,42 @@ def test_missing_live_avatar_cleared_and_placeholder_svg_not_cached(tmp_path):
         assert resp.headers.get("Cache-Control") == "private, max-age=2592000"
 
 
+def test_save_library_state_partial_updates_preserve_untouched_blobs(tmp_path):
+    store = Store(tmp_path / "data" / "headroom.db")
+    try:
+        store.save_library_state(
+            payloads={"p": 1},
+            movies=[{"id": 1}],
+            series=[{"id": 10}],
+            view={"entries": [{"id": "m-1"}]},
+            poster_index={"m-1": "thumb"},
+        )
+        store.save_library_state(dirty="scan")
+        state = store.library_state()
+        assert state["dirty"] == "scan"
+        assert state["view"] == {"entries": [{"id": "m-1"}]}
+        assert state["payloads"] == {"p": 1}
+        assert state["movies"] == [{"id": 1}]
+        assert state["series"] == [{"id": 10}]
+        assert store.poster_index() == {"m-1": "thumb"}
+
+        store.save_library_state(poster_index={"a": 1})
+        state = store.library_state()
+        assert state["payloads"] == {"p": 1}
+        assert state["movies"] == [{"id": 1}]
+        assert state["series"] == [{"id": 10}]
+        assert state["view"] == {"entries": [{"id": "m-1"}]}
+        assert store.poster_index() == {"a": 1}
+
+        store.save_library_state(movies=[{"id": 2}])
+        state = store.library_state()
+        assert state["movies"] == [{"id": 2}]
+        assert state["payloads"] == {"p": 1}
+        assert state["series"] == [{"id": 10}]
+        assert state["view"] == {"entries": [{"id": "m-1"}]}
+        assert store.poster_index() is None
+    finally:
+        store.close()
+
+
+
