@@ -878,6 +878,9 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
     job["message"] = "Grabbed. The current file stays until the smaller version is imported."
     if store is not None:
         store.save_replace_job(item_id, job)
+        _correct_missing_movie_message(cfg, store, item_id)
+        if str(item_id).startswith("movie-"):
+            job = dict((store.replace_jobs() or {}).get(item_id) or job)
         _start_finish(cfg, store, item_id)
     return {
         "ok": True,
@@ -929,7 +932,9 @@ def _serialized_swap(fn):
         with _ADVANCE_GUARD:
             lock = _ADVANCE_LOCKS.setdefault(key, threading.RLock())
         with lock:
-            return fn(cfg, store, item_id)
+            result = fn(cfg, store, item_id)
+            _correct_missing_movie_message(cfg, store, item_id)
+            return result
     return wrapped
 
 
@@ -1176,6 +1181,8 @@ def _advance_episode_swap(cfg: Config, store, item_id: str, job: Dict,
                         return True
                     pending.append(row)
                     store.save_replace_job(item_id, job)
+                    if not job.get("import_pending"):
+                        continue
                     return False
             if result == "imported":
                 done.append(folder)
@@ -1226,6 +1233,8 @@ def _advance_episode_swap(cfg: Config, store, item_id: str, job: Dict,
 def _current_bytes(cfg: Config, item_id: str) -> int:
     if item_id.startswith("movie-"):
         movie = Radarr(cfg.radarr_url, cfg.radarr_api_key).movie(int(item_id.split("-", 1)[1]))
+        if movie.get("hasFile") is False:
+            return 0
         movie_file = movie.get("movieFile") or {}
         return int(movie_file.get("size") or movie.get("sizeOnDisk") or 0)
     if item_id.startswith("season-"):
@@ -1299,6 +1308,75 @@ def _rejection_needs_replace(rows: List[Dict]) -> bool:
         if not all(_is_upgrade_rejection(rej) for rej in rejs):
             return False
     return saw_rejection
+
+
+class _PreloadedSonarr:
+    """Reuse the initial manual-import response when trying Sonarr fallbacks."""
+
+    def __init__(self, sonarr, found):
+        self._sonarr = sonarr
+        self._found = found
+
+    def manual_import(self, folder, series_id):
+        return self._found or []
+
+    def __getattr__(self, name):
+        return getattr(self._sonarr, name)
+
+
+MISSING_FILE_MESSAGE = "No current file; this download will restore it."
+
+
+def _movie_file_missing(movie: Dict) -> bool:
+    if not movie:
+        return False
+    if "hasFile" in movie:
+        return movie.get("hasFile") is False
+    return not movie.get("movieFile") and not int(movie.get("sizeOnDisk") or 0)
+
+
+_CURRENT_FILE_PHRASES = (
+    ("The current file is still here; trying again.", None),
+    ("The current file is still here.", None),
+    ("The current file stays until the replacement is imported.", None),
+    ("The current file stays until the new file is confirmed.", None),
+    ("The current file stays until the smaller version is imported.", None),
+    ("The current file was left in place.", None),
+    ("Headroom did not remove the current file.", None),
+    ("The current file was kept.", None),
+    ("Your current file was kept", None),
+)
+
+
+def _correct_missing_movie_message(cfg: Config, store, item_id: str) -> None:
+    """Describe a movie swap accurately when Radarr has no current file."""
+    if store is None or not str(item_id).startswith("movie-") or not getattr(cfg, "radarr_url", ""):
+        return
+    if library.source_of(cfg) != "live":
+        return
+    job = dict((store.replace_jobs() or {}).get(item_id) or {})
+    message = str(job.get("message") or "")
+    if not job or swap_done(job):
+        return
+    phrases = [a for a, _ in _CURRENT_FILE_PHRASES if a in message]
+    if not phrases:
+        return
+    try:
+        movie = Radarr(cfg.radarr_url, cfg.radarr_api_key).movie(int(str(item_id).split("-", 1)[1]))
+    except ServiceError:
+        return
+    if not _movie_file_missing(movie):
+        return
+    phrase = phrases[0]
+    if job.get("state") == "failed":
+        replacement = "There is still no current file."
+    elif phrase.endswith("; trying again."):
+        replacement = "Trying again. " + MISSING_FILE_MESSAGE
+    else:
+        replacement = MISSING_FILE_MESSAGE
+    message = message.replace(phrase, replacement)
+    job["message"] = message
+    store.save_replace_job(item_id, job)
 
 
 MISSING_TITLE_MESSAGE = "The title is no longer in the library. The current file was not removed by this swap."
@@ -1418,6 +1496,7 @@ def _import_replacement(cfg: Config, item_id: str, folder: str,
     _prefix, series_id, _season = item_id.split("-")
     sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
     found = sonarr.manual_import(folder, int(series_id))
+    raw_found = found
     if found:
         root = os.path.normpath(folder)
         filtered = []
@@ -1433,9 +1512,16 @@ def _import_replacement(cfg: Config, item_id: str, folder: str,
                 if row_eps and not (row_eps & episode_ids):
                     continue
             filtered.append(row)
-        if not filtered:
-            return "waiting"
         found = filtered
+    if not found and hasattr(sonarr, "get"):
+        from . import safe_import
+        _, downloaded, fallback = safe_import.season_candidates(
+            cfg, _PreloadedSonarr(sonarr, raw_found), item_id, folder)
+        if fallback and downloaded:
+            # Map and confirm these downloads through the same safe import path.
+            return "needs_replace"
+    if raw_found and not found:
+        return "waiting"
     if not found:
         sonarr.downloaded_episodes_scan()
         return "waiting"
@@ -1809,6 +1895,8 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
                 library.invalidate()
                 library.mark_dirty(store, "library")
             store.save_replace_job(item_id, resumed)
+            if not completed:
+                _correct_missing_movie_message(cfg, store, item_id)
             if completed:
                 _finish_notice(cfg, store, item_id)
             return

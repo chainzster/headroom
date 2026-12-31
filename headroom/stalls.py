@@ -482,6 +482,11 @@ def give_up(cfg, store, item_id, job):
     job.pop("stall_pending", None)
     job.pop("download_status", None)
     store.save_replace_job(item_id, job)
+    _r()._correct_missing_movie_message(cfg, store, item_id)
+    if item_id.startswith("movie-"):
+        saved = (store.replace_jobs() or {}).get(item_id) or {}
+        if saved.get("message"):
+            job["message"] = saved["message"]
     _r()._finish_notice(cfg, store, item_id)
 
 

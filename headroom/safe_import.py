@@ -53,6 +53,177 @@ def movie_candidates(radarr, movie_id, folder, library_folder=""):
     return found, []
 
 
+def _inside(path, folder):
+    if not path or not folder:
+        return False
+    path = os.path.normpath(str(path))
+    root = os.path.normpath(str(folder))
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def season_candidates(cfg, sonarr, item_id, folder, library_folder=""):
+    """Return (all rows, downloaded rows, whether a fallback lookup was used)."""
+    r = R()
+    _, sid, _ = item_id.split("-")
+    found = sonarr.manual_import(folder, int(sid)) or []
+
+    def usable(rows, fallback):
+        out = []
+        seen = set()
+        for row in rows or []:
+            path = str(row.get("path") or "")
+            if not path:
+                continue
+            if not _inside(path, folder):
+                continue
+            if re.search(r"(?:^|[._ -])(sample|trailer)(?:[._ -]|$)", os.path.basename(path), re.I):
+                continue
+            if fallback:
+                if library_folder and _inside(path, library_folder):
+                    continue
+                if os.path.isdir(folder) and not os.path.exists(path):
+                    continue
+                key = os.path.normpath(path)
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(row)
+        return out
+
+    filtered = usable(found, False)
+    getter = getattr(sonarr, "get", None)
+    if filtered or getter is None:
+        return found, filtered, False
+
+    if not library_folder and hasattr(sonarr, "series_one"):
+        library_folder = str((sonarr.series_one(int(sid)) or {}).get("path") or "")
+
+    download_ids = []
+    for q in r._queue_rows(cfg, item_id):
+        output = r._output_folder(q)
+        if output and os.path.normpath(output) == os.path.normpath(folder) and q.get("downloadId"):
+            download_ids.append(str(q["downloadId"]))
+
+    # Sonarr v3 returns the existing series library whenever seriesId is supplied,
+    # even together with downloadId. Map the downloaded files to the series below.
+    queries = [{"downloadId": d, "folder": folder, "filterExistingFiles": "false"}
+               for d in dict.fromkeys(download_ids)]
+    queries.append({"folder": folder, "filterExistingFiles": "false"})
+    for query in queries:
+        rows = getter("/api/v3/manualimport", query) or []
+        filtered = usable(rows, True)
+        if filtered:
+            return rows, filtered, True
+    return found, [], False
+
+
+def _filename_episodes(path):
+    """Parse standard SxxEyy, multi-episode and NxNN names."""
+    name = os.path.basename(str(path))
+    m = re.search(r"(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,3})((?:(?:-?e\d{1,3}))*)(?![0-9])", name, re.I)
+    if not m:
+        m2 = re.search(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![0-9])", name, re.I)
+        if not m2:
+            return None
+        return int(m2.group(1)), [int(m2.group(2))]
+    numbers = [int(m.group(2))]
+    for suffix in re.finditer(r"(-?)e(\d{1,3})", m.group(3) or "", re.I):
+        n = int(suffix.group(2))
+        if suffix.group(1) and numbers[-1] < n:
+            numbers.extend(range(numbers[-1] + 1, n + 1))
+        else:
+            numbers.append(n)
+    return int(m.group(1)), numbers
+
+
+def map_season_fallback(cfg, item_id, folder, rows, episodes):
+    """Assign downloaded files to the queued series and its episode IDs."""
+    r = R()
+    _, sid, season = item_id.split("-")
+    sid, season = int(sid), int(season)
+    queue = [q for q in r._queue_rows(cfg, item_id)
+             if r._output_folder(q) and os.path.normpath(r._output_folder(q)) == os.path.normpath(folder)]
+    queued_ids = list(dict.fromkeys(int(q["episodeId"]) for q in queue if q.get("episodeId")))
+    mapped = []
+    claimed = set()
+    for original in rows:
+        row = dict(original)
+        reported = row.get("series") or {}
+        reported_id = reported.get("id") if isinstance(reported, dict) else None
+        if not reported_id:
+            reported_id = row.get("seriesId")
+        if reported_id and int(reported_id) != sid:
+            raise r.ReplaceError("Sonarr matched the download to another series. The current files were left in place.")
+
+        ids = []
+        for e in row.get("episodes") or []:
+            if not isinstance(e, dict):
+                continue
+            if e.get("seriesId") and int(e["seriesId"]) != sid:
+                raise r.ReplaceError("Sonarr matched the download to another series. The current files were left in place.")
+            if e.get("id") is not None:
+                ids.append(int(e["id"]))
+            elif e.get("episodeNumber") is not None:
+                sn = e.get("seasonNumber", row.get("seasonNumber"))
+                ids.extend(int(ep["id"]) for ep in episodes.values()
+                           if sn is not None and ep.get("seasonNumber") is not None
+                           and int(ep["seasonNumber"]) == int(sn)
+                           and ep.get("episodeNumber") is not None
+                           and int(ep["episodeNumber"]) == int(e["episodeNumber"]))
+        if not ids:
+            ids = [int(e) for e in row.get("episodeIds") or []]
+        if not ids:
+            path = str(row.get("path") or "")
+            parsed = _filename_episodes(path)
+            if parsed is None:
+                current = os.path.normpath(path)
+                root = os.path.normpath(folder)
+                while current != root:
+                    parent = os.path.dirname(current)
+                    if parent == current:
+                        break
+                    current = parent
+                    parsed = _filename_episodes(current)
+                    if parsed is not None:
+                        break
+            if parsed is not None:
+                sn, numbers = parsed
+                if sn != season:
+                    raise r.ReplaceError("Sonarr matched the download to another season. The current files were left in place.")
+                for n in numbers:
+                    matches = [int(ep["id"]) for ep in episodes.values()
+                               if ep.get("seasonNumber") is not None and int(ep["seasonNumber"]) == sn
+                               and ep.get("episodeNumber") is not None and int(ep["episodeNumber"]) == n]
+                    if len(matches) != 1:
+                        raise r.ReplaceError("Sonarr could not match the download to episodes. The current files were left in place.")
+                    ids.extend(matches)
+            elif len(rows) == 1 and queued_ids:
+                ids = list(queued_ids)
+        if not ids:
+            raise r.ReplaceError("Sonarr could not match the download to episodes. The current files were left in place.")
+        if queued_ids and not set(ids).issubset(set(queued_ids)):
+            raise r.ReplaceError("Sonarr matched the download to a different episode. The current files were left in place.")
+        if claimed.intersection(ids):
+            raise r.ReplaceError("Sonarr found more than one downloaded file for the same episode. The current files were left in place.")
+        claimed.update(ids)
+        row.pop("episodes", None)
+        row["episodeIds"] = list(dict.fromkeys(ids))
+        rejections = []
+        for rejection in row.get("rejections") or []:
+            reason = str(rejection.get("reason") or "") if isinstance(rejection, dict) else str(rejection or "")
+            if reason.strip().lower() in ("unknown series", "unknown episode", "unable to determine episode",
+                                          "unable to determine series", "episodes not selected"):
+                continue
+            rejections.append(rejection)
+        row["rejections"] = rejections
+        if not row.get("downloadId"):
+            did = next((q.get("downloadId") for q in queue if q.get("downloadId")), None)
+            if did:
+                row["downloadId"] = str(did)
+        mapped.append(row)
+    return mapped
+
+
 def _reasons(row):
     out = []
     for rejection in row.get("rejections") or []:
@@ -82,31 +253,25 @@ def start(cfg, store, item_id, job, folder):
             return "waiting"
         chosen = found[0] if len(found) == 1 else max(found, key=lambda x: int(x.get("size") or 0))
         existing = movie.get("movieFile") or {}
-        if existing:
+        if existing and movie.get("hasFile") is not False:
             old.append({"id": existing.get("id"), "path": existing.get("path") or "",
                         "size": int(existing.get("size") or 0)})
         selected = [(chosen, [])]
         series = None
     else:
         _, sid, season = item_id.split("-")
-        found = c.manual_import(folder, int(sid)) or []
         series = c.series_one(int(sid)) if hasattr(c, "series_one") else {}
-        root = os.path.normpath(folder)
-        filtered = []
-        for row in found:
-            path = str(row.get("path") or "")
-            if not path:
-                continue
-            path = os.path.normpath(path)
-            if path != root and not path.startswith(root.rstrip("/") + "/"):
-                continue
-            if re.search(r"(?:^|[._ -])(sample|trailer)(?:[._ -]|$)", os.path.basename(path), re.I):
-                continue
-            filtered.append(row)
+        found, filtered, fallback = season_candidates(cfg, c, item_id, folder, str((series or {}).get("path") or ""))
         if not filtered:
             return "waiting"
         episodes = {int(e["id"]): e for e in c.episodes(int(sid)) if e.get("id") is not None}
         files = {int(f["id"]): f for f in c.episode_files(int(sid)) if f.get("id") is not None}
+        if fallback:
+            library_paths = {os.path.normpath(str(f["path"])) for f in files.values() if f.get("path")}
+            filtered = [row for row in filtered if os.path.normpath(str(row["path"])) not in library_paths]
+            if not filtered:
+                return "waiting"
+            filtered = map_season_fallback(cfg, item_id, folder, filtered, episodes)
         selected = []
         wanted = []
         for row in filtered:
@@ -166,7 +331,11 @@ def start(cfg, store, item_id, job, folder):
     pending = {"folder": folder, "started": time.time(), "sources": sources, "old": old,
                "local": any(o.get("path") and os.path.isfile(o["path"]) for o in old)}
     job["import_pending"] = pending
-    job.update(state="downloading", message="Importing the smaller download with ManualImport. The current file stays until the new file is confirmed.")
+    pending["missing_original"] = bool(item_id.startswith("movie-") and r._movie_file_missing(movie))
+    message = "Importing the smaller download with ManualImport. The current file stays until the new file is confirmed."
+    if pending["missing_original"]:
+        message = "Importing the downloaded file with ManualImport. " + r.MISSING_FILE_MESSAGE
+    job.update(state="downloading", message=message)
     store.save_replace_job(item_id, job)
     try:
         result = c.manual_import_files(payload)
@@ -217,6 +386,8 @@ def confirm(cfg, store, item_id, job):
     if item_id.startswith("movie-"):
         movie = c.movie(int(item_id.split("-")[1]))
         f = movie.get("movieFile") or {}
+        if movie.get("hasFile") is False:
+            f = {}
         old = pending["old"][0] if pending["old"] else {}
         confirmed = _different(f, old.get("id"), old.get("path")) and _file_ok(f, pending)
         current = int(job.get("current_bytes") or 0)
@@ -264,7 +435,10 @@ def confirm(cfg, store, item_id, job):
                 job.update(state="failed", message="The manual import could not be confirmed. Headroom did not remove the current file.")
                 store.save_replace_job(item_id, job)
                 return "failed"
-            job.update(state="downloading", message="The manual import was not confirmed. The current file is still here; trying again.")
+            message = "The manual import was not confirmed. The current file is still here; trying again."
+            if pending.get("missing_original"):
+                message = "The manual import was not confirmed; trying again. " + r.MISSING_FILE_MESSAGE
+            job.update(state="downloading", message=message)
             store.save_replace_job(item_id, job)
             return "waiting"
         store.save_replace_job(item_id, job)
