@@ -37,15 +37,17 @@ IMPORT_POLL_SECONDS = 0.45
 
 _JOB_LOCK = threading.Lock()
 _JOB: Dict[str, Any] = {"running": False}
+_FIXTURE_LOCK = threading.Lock()
 _FIXTURE_RESOLVED: set = set()
 _FIXTURE_MATCHES: Dict[str, Dict[str, Any]] = {}
 _FIXTURE_IGNORED: Dict[str, Dict[str, Any]] = {}
 
 
 def reset_fixture_state() -> None:
-    _FIXTURE_RESOLVED.clear()
-    _FIXTURE_MATCHES.clear()
-    _FIXTURE_IGNORED.clear()
+    with _FIXTURE_LOCK:
+        _FIXTURE_RESOLVED.clear()
+        _FIXTURE_MATCHES.clear()
+        _FIXTURE_IGNORED.clear()
 
 
 def catalog_rows(plex_items) -> List[Dict[str, Any]]:
@@ -79,27 +81,62 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
     """Group movie files that Plex or Radarr is missing. No service calls."""
     movies = list(payloads.get("radarr_movies.json") or [])
     catalog = list(payloads.get("plex_catalog.json") or [])
+    untracked_movies = list(payloads.get("plex_movies.json") or [])
     torrents = list(payloads.get("_torrents") or [])
     copies = {
         match.norm_path(path)
         for row in (payloads.get("movie_copies.json") or [])
         for path in (row.get("files") or [])
     }
+    present_cache: Dict[str, bool] = {}
+
+    def is_present(p: str) -> bool:
+        if p not in present_cache:
+            present_cache[p] = _present(p)
+        return present_cache[p]
+
     live_paths = set()
     deleted_files = []
+    # Pre-index catalog by id, path, folder, and normalized title for O(M+C) matching.
+    cat_by_id: Dict[str, List[Dict]] = {}
+    cat_by_path: Dict[str, List[Dict]] = {}
+    cat_by_dir: Dict[str, List[Dict]] = {}
+    cat_by_title: Dict[str, List[Dict]] = {}
     for item in catalog:
-        paths = [_mapped(path, mappings) for path in item.get("files") or []]
+        mapped_files = [_mapped(path, mappings) for path in item.get("files") or []]
         if item.get("plex_deleted"):
-            for path in paths:
+            for path in mapped_files:
                 deleted_files.append((path, item))
-            continue
-        live_paths.update(paths)
+        else:
+            live_paths.update(mapped_files)
+        for kind, ident in match.guids_from_metadata(item).items():
+            cat_by_id.setdefault("%s:%s" % (kind, ident), []).append(item)
+        for path in mapped_files:
+            if not path:
+                continue
+            cat_by_path.setdefault(path, []).append(item)
+            parent = os.path.dirname(path)
+            if parent:
+                cat_by_dir.setdefault(parent, []).append(item)
+        ntitle = match.norm_title(item.get("title") or "")
+        if ntitle:
+            cat_by_title.setdefault(ntitle, []).append(item)
+
+    untracked_by_title: Dict[str, List[Dict]] = {}
+    for row in untracked_movies:
+        ntitle = match.norm_title(row.get("title") or "")
+        if ntitle:
+            untracked_by_title.setdefault(ntitle, []).append(row)
 
     radarr_paths = set()
+    movies_by_title: Dict[str, List[Dict]] = {}
     for movie in movies:
         path = match.norm_path(((movie.get("movieFile") or {}).get("path")) or "")
         if path and movie.get("radarrHasFile", movie.get("hasFile")):
             radarr_paths.add(path)
+        ntitle = match.norm_title(movie.get("title") or "")
+        if ntitle:
+            movies_by_title.setdefault(ntitle, []).append(movie)
 
     items = []
     seen = set()
@@ -112,7 +149,7 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
         items.append(item)
 
     for path, plex_item in deleted_files:
-        if not _present(path):
+        if not is_present(path):
             continue
         add(_row(
             "missing_plex", path, _row_bytes(path, plex_item.get("files")),
@@ -125,25 +162,58 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
             torrents=torrents,
         ))
 
-    for row in payloads.get("plex_movies.json") or []:
+    movie_section = _movie_section(catalog)
+    for row in untracked_movies:
         if not row.get("disk_only"):
             continue
         path = match.norm_path(((row.get("files") or [""])[0]) or "")
-        if not path or path in live_paths or not _present(path):
+        if not path or path in live_paths or not is_present(path):
             continue
         add(_row(
             "missing_plex", path, _row_bytes(path, row.get("files")),
             row.get("title"), row.get("year"),
-            section_id=row.get("section_id") or _movie_section(catalog),
+            section_id=row.get("section_id") or movie_section,
             problem="The file is on disk, and Plex has no item for it.",
             action="Scan %s in Plex." % _folder_label(path),
             torrents=torrents,
         ))
 
+    def candidate_catalog_for(movie: Dict) -> List[Dict]:
+        pool: List[Dict] = []
+        seen_obj = set()
+
+        def push(seq):
+            for it in seq or ():
+                oid = id(it)
+                if oid not in seen_obj:
+                    seen_obj.add(oid)
+                    pool.append(it)
+
+        if movie.get("tmdbId"):
+            push(cat_by_id.get("tmdb:%s" % movie.get("tmdbId")))
+        if movie.get("imdbId"):
+            push(cat_by_id.get("imdb:%s" % str(movie.get("imdbId")).lower()))
+        mp = match.norm_path(((movie.get("movieFile") or {}).get("path")) or "")
+        if mp:
+            push(cat_by_path.get(mp))
+        folder = match.norm_path(movie.get("path") or "")
+        if folder:
+            push(cat_by_dir.get(folder))
+        ntitle = match.norm_title(movie.get("title") or "")
+        if ntitle:
+            push(cat_by_title.get(ntitle))
+        return pool
+
+    matched_keys = set()
     for movie in movies:
+        cands = candidate_catalog_for(movie)
+        for item in cands:
+            if not item.get("plex_deleted") and _same_film(movie, item, mappings):
+                matched_keys.add(str(item.get("rating_key") or ""))
         if movie.get("radarrHasFile", _radarr_had_file(movie)):
             continue
-        hits = _files_for_movie(movie, catalog, payloads.get("plex_movies.json") or [], mappings)
+        ntitle = match.norm_title(movie.get("title") or "")
+        hits = _files_for_movie(movie, cands, untracked_by_title.get(ntitle) or [], mappings, is_present)
         if not hits:
             continue
         path, plex_item, confidence, candidates = hits[0]
@@ -179,14 +249,6 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
             torrents=torrents, dest=folder,
         ))
 
-    matched_keys = set()
-    for movie in movies:
-        for item in catalog:
-            if item.get("plex_deleted"):
-                continue
-            if _same_film(movie, item, mappings):
-                matched_keys.add(str(item.get("rating_key") or ""))
-
     for item in catalog:
         if item.get("plex_deleted"):
             continue
@@ -194,7 +256,7 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
         if key and key in matched_keys:
             continue
         path = _mapped((item.get("files") or [""])[0], mappings)
-        if not path or path not in live_paths or not _present(path):
+        if not path or path not in live_paths or not is_present(path):
             continue
         if path in radarr_paths or path in seen:
             continue
@@ -204,10 +266,7 @@ def detect(payloads: Dict[str, Any], mappings=None) -> Dict[str, Any]:
         if not ids.get("tmdb"):
             warning = "Plex has no TMDb id for this film, so Radarr cannot add it safely."
             ambiguous = True
-        title_hits = [
-            movie for movie in movies
-            if match.norm_title(movie.get("title") or "") == match.norm_title(item.get("title") or "")
-        ]
+        title_hits = movies_by_title.get(match.norm_title(item.get("title") or "")) or []
         if title_hits and not any(_same_film(movie, item, mappings) for movie in title_hits):
             warning = "A Radarr movie has a similar title. Check this is a different film."
             ambiguous = True
@@ -391,49 +450,55 @@ def start_job(cfg: Config, store, items: List[Dict[str, Any]], fixture: bool = F
 
 def _run_job(cfg, store, items, fixture):
     try:
-        os.nice(19)
-    except OSError:
-        pass
-    results = []
-    synced_at = 0
-    if not fixture and store is not None:
         try:
-            synced_at = int((store.library_meta() or {}).get("synced_at") or 0)
-        except Exception:
-            synced_at = 0
-    for index, item in enumerate(items):
-        with _JOB_LOCK:
-            _JOB["current"] = item.get("title") or item.get("id")
-            _JOB["current_id"] = str(item.get("id") or "")
-        if fixture:
-            result = _result(item, "Fixed", "Sample data. Nothing was changed.")
-        else:
+            os.nice(19)
+        except OSError:
+            pass
+        results = []
+        synced_at = 0
+        if not fixture and store is not None:
             try:
-                result = apply_fix(cfg, store, item)
-            except Exception as exc:
-                result = _result(item, "Failed", str(exc))
-        results.append(result)
-        if result.get("status") == "Fixed":
-            item_id = str(item.get("id") or "")
-            if item_id:
-                if fixture:
-                    _FIXTURE_RESOLVED.add(item_id)
-                elif store is not None:
-                    try:
-                        store.mark_fix_resolved(item_id, synced_at)
-                    except Exception:
-                        pass
-        if store is not None:
-            store.add_fix_log(result)
+                synced_at = int((store.library_meta() or {}).get("synced_at") or 0)
+            except Exception:
+                synced_at = 0
+        for index, item in enumerate(items):
+            with _JOB_LOCK:
+                _JOB["current"] = item.get("title") or item.get("id")
+                _JOB["current_id"] = str(item.get("id") or "")
+            if fixture:
+                result = _result(item, "Fixed", "Sample data. Nothing was changed.")
+            else:
+                try:
+                    result = apply_fix(cfg, store, item)
+                except Exception as exc:
+                    result = _result(item, "Failed", str(exc))
+            results.append(result)
+            if result.get("status") == "Fixed":
+                item_id = str(item.get("id") or "")
+                if item_id:
+                    if fixture:
+                        with _FIXTURE_LOCK:
+                            _FIXTURE_RESOLVED.add(item_id)
+                    elif store is not None:
+                        try:
+                            store.mark_fix_resolved(item_id, synced_at)
+                        except Exception:
+                            pass
+            if store is not None:
+                try:
+                    store.add_fix_log(result)
+                except Exception:
+                    pass
+            with _JOB_LOCK:
+                _JOB["done"] = index + 1
+                _JOB["results"] = list(results)
+            if index + 1 < len(items):
+                time.sleep(0.4)
+    finally:
         with _JOB_LOCK:
-            _JOB["done"] = index + 1
-            _JOB["results"] = list(results)
-        if index + 1 < len(items):
-            time.sleep(0.4)
-    with _JOB_LOCK:
-        _JOB["running"] = False
-        _JOB["current"] = ""
-        _JOB["current_id"] = ""
+            _JOB["running"] = False
+            _JOB["current"] = ""
+            _JOB["current_id"] = ""
     if not fixture and store is not None:
         try:
             from . import library
@@ -622,28 +687,51 @@ def _import_episode(cfg, item, path) -> Dict[str, Any]:
     if rejections:
         reason = rejections[0].get("reason") if isinstance(rejections[0], dict) else str(rejections[0])
         return _result(item, "Needs attention", reason or "Sonarr rejected this file.")
+    target_ep_ids = {int(ep.get("id")) for ep in episodes if ep.get("id") is not None}
     _drop_torrent_keep_file(cfg, path)
     sonarr.manual_import_files([{
         "path": chosen.get("path") or path,
         "seriesId": series_id,
-        "episodeIds": [int(ep.get("id")) for ep in episodes if ep.get("id") is not None],
+        "episodeIds": sorted(target_ep_ids),
         "quality": chosen.get("quality"),
         "languages": chosen.get("languages") or [],
         "releaseGroup": chosen.get("releaseGroup") or "",
         "downloadId": chosen.get("downloadId") or "",
         "indexerFlags": chosen.get("indexerFlags") or 0,
     }])
-    target_base = os.path.basename(path)
     deadline = time.monotonic() + float(IMPORT_WAIT_SECONDS)
     while time.monotonic() < deadline:
         try:
             ep_files = sonarr.episode_files(series_id) or []
-            if any(match.norm_path(f.get("path") or "") == match.norm_path(path) or os.path.basename(f.get("path") or "") == target_base for f in ep_files):
+            if any(match.norm_path(f.get("path") or "") == match.norm_path(path) for f in ep_files):
                 return _result(item, "Fixed", "Sonarr has the file.")
         except Exception:
-            break
+            pass
+        if target_ep_ids and hasattr(sonarr, "episodes"):
+            try:
+                eps = sonarr.episodes(series_id) or []
+                if any(int(ep.get("id") or 0) in target_ep_ids and (ep.get("hasFile") or int(ep.get("episodeFileId") or 0) > 0) for ep in eps):
+                    return _result(item, "Fixed", "Sonarr has the file.")
+            except Exception:
+                pass
         time.sleep(min(float(IMPORT_POLL_SECONDS), max(0.05, deadline - time.monotonic())))
     return _result(item, "Needs attention", "The import was sent; Sonarr is still processing it.", pending=True)
+
+
+def _match_root_by_path(item_path: str, folders: List[Dict]) -> str:
+    norm_item = match.norm_path(item_path or "")
+    if not norm_item:
+        return ""
+    best = ""
+    for row in folders or []:
+        root = match.norm_path(str((row or {}).get("path") or ""))
+        if not root:
+            continue
+        prefix = root if root == os.sep else root + os.sep
+        if norm_item == root or norm_item.startswith(prefix):
+            if len(root) > len(best):
+                best = str(row.get("path") or root)
+    return best
 
 
 def _add_series(cfg, item) -> int:
@@ -660,14 +748,15 @@ def _add_series(cfg, item) -> int:
         raise RuntimeError("More than one Sonarr show matches this title.")
     lookup = hits[0]
     tvdb_found = str(lookup.get("tvdbId") or "")
-    existing = [row for row in sonarr.series() if str(row.get("tvdbId") or "") == tvdb_found]
+    all_series = sonarr.series()
+    existing = [row for row in all_series if str(row.get("tvdbId") or "") == tvdb_found]
     if existing:
         return int(existing[0]["id"])
     body = dict(lookup)
     body.pop("id", None)
     body["tvdbId"] = int(tvdb_found) if tvdb_found.isdigit() else lookup.get("tvdbId")
-    body["qualityProfileId"] = _sonarr_profile(sonarr)
-    body["rootFolderPath"] = _sonarr_root(cfg, sonarr)
+    body["qualityProfileId"] = _sonarr_profile(sonarr, all_series)
+    body["rootFolderPath"] = _sonarr_root(cfg, sonarr, all_series, item.get("folder") or item.get("path") or "")
     body["seasonFolder"] = True
     body["monitored"] = False
     body["seriesType"] = body.get("seriesType") or "standard"
@@ -677,7 +766,7 @@ def _add_series(cfg, item) -> int:
         "searchForMissingEpisodes": False,
         "searchForCutoffUnmetEpisodes": False,
     }
-    language = _sonarr_language_profile(sonarr)
+    language = _sonarr_language_profile(sonarr, all_series)
     if language is not None:
         body["languageProfileId"] = language
     else:
@@ -703,7 +792,7 @@ def _preferred_id(available: List[Dict], used: List[int]) -> Optional[int]:
     return valid[0]
 
 
-def _sonarr_language_profile(sonarr: Sonarr) -> Optional[int]:
+def _sonarr_language_profile(sonarr: Sonarr, all_series: Optional[List[Dict]] = None) -> Optional[int]:
     getter = getattr(sonarr, "language_profiles", None)
     if getter is None:
         return None
@@ -713,27 +802,33 @@ def _sonarr_language_profile(sonarr: Sonarr) -> Optional[int]:
         if exc.status in (404, 405):
             return None
         raise
-    chosen = _preferred_id(profiles, [int(show.get("languageProfileId") or 0) for show in sonarr.series()])
+    series_rows = all_series if all_series is not None else sonarr.series()
+    chosen = _preferred_id(profiles, [int(show.get("languageProfileId") or 0) for show in series_rows])
     if chosen is None:
         raise RuntimeError("Sonarr has no language profile.")
     return chosen
 
 
-def _sonarr_profile(sonarr: Sonarr) -> int:
-    used = [int(show.get("qualityProfileId") or 0) for show in sonarr.series()]
+def _sonarr_profile(sonarr: Sonarr, all_series: Optional[List[Dict]] = None) -> int:
+    series_rows = all_series if all_series is not None else sonarr.series()
+    used = [int(show.get("qualityProfileId") or 0) for show in series_rows]
     chosen = _preferred_id(sonarr.quality_profiles(), [ident for ident in used if ident])
     if chosen is not None:
         return chosen
     raise RuntimeError("Sonarr has no quality profile.")
 
 
-def _sonarr_root(cfg, sonarr: Sonarr) -> str:
-    available = [str(folder.get("path") or "") for folder in sonarr.root_folders()]
+def _sonarr_root(cfg, sonarr: Sonarr, all_series: Optional[List[Dict]] = None, item_path: str = "") -> str:
+    folders = sonarr.root_folders()
+    matched = _match_root_by_path(item_path, folders)
+    if matched:
+        return matched
+    available = [str(folder.get("path") or "") for folder in folders]
     available = [path for path in available if path]
     if not available:
         raise RuntimeError("Sonarr has no root folder.")
     counts: Dict[str, int] = {}
-    for show in sonarr.series():
+    for show in (all_series if all_series is not None else sonarr.series()):
         path = str(show.get("rootFolderPath") or "") or os.path.dirname(str(show.get("path") or ""))
         if path:
             key = os.path.normpath(path)
@@ -785,13 +880,8 @@ def _import_existing(cfg, item, path, movie_id: int) -> Dict[str, Any]:
     chosen = None
     if folder in roots:
         # Loose file in a shared Movies root: avoid scanning the entire root folder.
-        try:
-            candidates = radarr.manual_import(path)
-            chosen = _pick_candidate(candidates, path)
-        except ServiceError:
-            chosen = None
-        if chosen is None:
-            chosen = _fallback_movie_candidate(path)
+        candidates = radarr.manual_import(path)
+        chosen = _pick_candidate(candidates, path)
     else:
         candidates = radarr.manual_import(folder)
         chosen = _pick_candidate(candidates, path)
@@ -831,14 +921,15 @@ def _add_movie(cfg, item) -> int:
     if not tmdb:
         raise RuntimeError("This film has no TMDb id.")
     radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
-    existing = [movie for movie in radarr.movies() if str(movie.get("tmdbId") or "") == tmdb]
+    all_movies = radarr.movies()
+    existing = [movie for movie in all_movies if str(movie.get("tmdbId") or "") == tmdb]
     if existing:
         return int(existing[0]["id"])
     lookup = radarr.lookup_tmdb(tmdb)
     if not lookup:
         raise RuntimeError("Radarr could not look up this film.")
-    profile = _quality_profile(cfg, radarr)
-    root = _root_folder(cfg, radarr)
+    profile = _quality_profile(cfg, radarr, all_movies)
+    root = _root_folder(cfg, radarr, all_movies, item.get("path") or "")
     body = dict(lookup)
     body["qualityProfileId"] = profile
     body["rootFolderPath"] = root
@@ -851,14 +942,14 @@ def _add_movie(cfg, item) -> int:
     return movie_id
 
 
-def _quality_profile(cfg, radarr: Radarr) -> int:
+def _quality_profile(cfg, radarr: Radarr, all_movies: Optional[List[Dict]] = None) -> int:
     wanted = str(getattr(cfg, "radarr_quality_profile", "") or "").strip()
     profiles = radarr.quality_profiles()
     if wanted:
         for profile in profiles:
             if str(profile.get("id")) == wanted or str(profile.get("name") or "") == wanted:
                 return int(profile["id"])
-    movies = radarr.movies()
+    movies = all_movies if all_movies is not None else radarr.movies()
     counts: Dict[int, int] = {}
     for movie in movies:
         ident = int(movie.get("qualityProfileId") or 0)
@@ -871,12 +962,15 @@ def _quality_profile(cfg, radarr: Radarr) -> int:
     raise RuntimeError("Radarr has no quality profile.")
 
 
-def _root_folder(cfg, radarr: Radarr) -> str:
+def _root_folder(cfg, radarr: Radarr, all_movies: Optional[List[Dict]] = None, item_path: str = "") -> str:
     wanted = str(getattr(cfg, "radarr_root_folder", "") or "").strip()
-    folders = radarr.root_folders()
     if wanted:
         return wanted
-    movies = radarr.movies()
+    folders = radarr.root_folders()
+    matched = _match_root_by_path(item_path, folders)
+    if matched:
+        return matched
+    movies = all_movies if all_movies is not None else radarr.movies()
     counts: Dict[str, int] = {}
     for movie in movies:
         path = str(movie.get("rootFolderPath") or "")
@@ -901,16 +995,24 @@ def _drop_torrent_keep_file(cfg, path: str) -> None:
         rows = transmission.list_torrents(client)
     except transmission.TransmissionError as exc:
         raise RuntimeError("Could not check Transmission before moving the file.") from exc
-    ids = []
-    target = match.norm_path(path)
+    target = os.path.realpath(path) if path else ""
+    if not target:
+        return
+    to_drop = []
     for torrent in rows:
-        for claimed in torrent.get("paths") or []:
-            claimed = match.norm_path(claimed)
-            if target == claimed or target.startswith(claimed + os.sep) or claimed.startswith(target + os.sep):
-                ids.append(int(torrent["id"]))
-                break
-    if ids:
-        transmission.remove_torrents(client, ids, delete_data=False)
+        t_hash = str(torrent.get("hash") or "").lower()
+        t_files = [os.path.realpath(p) for p in (torrent.get("files") or []) if p]
+        t_paths = [os.path.realpath(p) for p in (torrent.get("paths") or []) if p]
+        # Only drop torrents that exclusively own this single file (never drop multi-file / season packs).
+        if t_files:
+            if len(t_files) == 1 and t_files[0] == target:
+                to_drop.append(t_hash or torrent.get("id"))
+        elif t_paths:
+            if target in t_paths and len(t_paths) == 1:
+                to_drop.append(t_hash or torrent.get("id"))
+    to_drop = [x for x in to_drop if x is not None and x != ""]
+    if to_drop:
+        transmission.remove_torrents(client, to_drop, delete_data=False)
     if not os.path.isfile(path):
         raise RuntimeError("The file disappeared after the torrent was removed.")
 
@@ -940,8 +1042,6 @@ def _pick_candidate(candidates, path: str) -> Optional[Dict]:
     hits = [row for row in candidates or [] if match.norm_path(row.get("path") or "") == target]
     if len(hits) == 1:
         return hits[0]
-    if len(hits) > 1:
-        return None
     return None
 
 
@@ -979,6 +1079,7 @@ def _fix_missing_plex(cfg, item, path: str, folder: str) -> Dict[str, Any]:
     if url and token and section_id:
         deadline = time.monotonic() + float(PLEX_SCAN_WAIT_SECONDS)
         title = str(item.get("title") or "")
+        delay = float(PLEX_SCAN_POLL_SECONDS)
         while True:
             seen = plex.section_has_file(url, token, str(section_id), path, title=title)
             if seen is True:
@@ -988,7 +1089,8 @@ def _fix_missing_plex(cfg, item, path: str, folder: str) -> Dict[str, Any]:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(float(PLEX_SCAN_POLL_SECONDS), remaining))
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 1.5, 16.0)
     return _result(item, "Needs attention", "Plex is rescanning; this will clear after the next refresh.", pending=True)
 
 
@@ -1024,11 +1126,15 @@ def _row(group, path, size, title, year, problem, action, torrents, warning="",
     }
 
 
-def _files_for_movie(movie, catalog, untracked, mappings):
+_CONF_RANK = {"id": 4, "path": 3, "title-year": 2, "title": 1}
+
+
+def _files_for_movie(movie, catalog, untracked, mappings, is_present=None):
+    check = is_present or _present
     hits = []
     for item in catalog:
         paths = [_mapped(path, mappings) for path in item.get("files") or []]
-        paths = [path for path in paths if path and _present(path)]
+        paths = [path for path in paths if path and check(path)]
         if not paths:
             continue
         confidence = _match_confidence(movie, item, mappings)
@@ -1037,13 +1143,15 @@ def _files_for_movie(movie, catalog, untracked, mappings):
     if not hits:
         for row in untracked:
             paths = [match.norm_path(path) for path in (row.get("files") or []) if path]
-            paths = [path for path in paths if _present(path)]
+            paths = [path for path in paths if check(path)]
             if not paths:
                 continue
-            if _match_confidence(movie, row, mappings):
-                hits.append((paths[0], row, "title"))
+            conf = _match_confidence(movie, row, mappings)
+            if conf:
+                hits.append((paths[0], row, conf))
     if not hits:
         return []
+    hits.sort(key=lambda h: -_CONF_RANK.get(h[2], 0))
     best = hits[0]
     return [(best[0], best[1], best[2], len(hits))]
 
@@ -1053,14 +1161,19 @@ def _same_film(movie, item, mappings) -> bool:
 
 
 def _match_confidence(movie, item, mappings) -> str:
-    movie_ids = set()
+    movie_id_map: Dict[str, str] = {}
     if movie.get("tmdbId"):
-        movie_ids.add("tmdb:%s" % movie.get("tmdbId"))
+        movie_id_map["tmdb"] = str(movie.get("tmdbId"))
     if movie.get("imdbId"):
-        movie_ids.add("imdb:%s" % str(movie.get("imdbId")).lower())
-    item_ids = {"%s:%s" % (kind, ident) for kind, ident in match.guids_from_metadata(item).items()}
-    if movie_ids & item_ids:
-        return "id"
+        movie_id_map["imdb"] = str(movie.get("imdbId")).lower()
+    item_id_map = match.guids_from_metadata(item)
+    shared_kinds = set(movie_id_map) & set(item_id_map)
+    for kind in shared_kinds:
+        if movie_id_map[kind] == item_id_map[kind]:
+            return "id"
+    # If both items declare the same ID namespace and explicitly disagree, they are NOT the same film.
+    if shared_kinds:
+        return ""
     movie_path = match.norm_path(((movie.get("movieFile") or {}).get("path")) or "")
     folder = match.norm_path(movie.get("path") or "")
     for path in item.get("files") or []:
@@ -1072,11 +1185,14 @@ def _match_confidence(movie, item, mappings) -> str:
     title = match.norm_title(movie.get("title") or "")
     other = match.norm_title(item.get("title") or "")
     if title and title == other:
-        if movie.get("year") in (None, "", 0, "0") or item.get("year") in (None, "", 0, "0"):
+        myear = movie.get("year")
+        iyear = item.get("year")
+        if myear in (None, "", 0, "0") or iyear in (None, "", 0, "0"):
             return "title"
-        if _years_close(movie.get("year"), item.get("year")):
+        if _years_close(myear, iyear):
             return "title-year"
-        return "title"
+        # Explicit years differ by >1 -> different remake/release.
+        return ""
     return ""
 
 
@@ -1302,12 +1418,14 @@ def lookup_candidates(cfg: Config, item: Dict[str, Any], query: str = "", fixtur
     return {"query": term, "media": "movie", "candidates": cands[:6], "confident": confident}
 
 
-def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int = 60) -> Dict[str, Any]:
+def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int = 60,
+                    max_seconds: float = 30.0) -> Dict[str, Any]:
     """Resolve missing-TMDb and title-only warnings using Radarr/Sonarr lookup (cached in store)."""
     if cfg is None:
         return found
     cache = store.fix_lookup_cache() if store is not None else {}
     now = int(time.time())
+    deadline = time.monotonic() + float(max_seconds)
     dirty = False
     lookups = 0
     for group in found.get("groups") or []:
@@ -1319,7 +1437,7 @@ def enrich_warnings(cfg: Config, store, found: Dict[str, Any], max_lookups: int 
             cached = cache.get(item_id)
             if cached and (now - int(cached.get("ts") or 0)) < 7 * 86400:
                 res = cached
-            elif lookups < max_lookups:
+            elif lookups < max_lookups and time.monotonic() < deadline:
                 try:
                     res = lookup_candidates(cfg, item)
                     res["ts"] = now

@@ -9,5 +9,6 @@ Type=oneshot
 WorkingDirectory=%h/headroom
 ExecStart=/bin/bash %h/headroom/update.sh --auto
 Nice=10
+UMask=0077
 StandardOutput=append:%h/.local/share/headroom/update.log
 StandardError=append:%h/.local/share/headroom/update.log

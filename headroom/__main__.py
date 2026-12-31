@@ -80,7 +80,7 @@ def main(argv=None) -> int:
     _setup_logging(cfg.log_path)
     log = logging.getLogger("headroom")
 
-    from waitress import serve
+    from waitress import create_server
 
     from .app import create_app
     from .monitor import Monitor
@@ -90,10 +90,21 @@ def main(argv=None) -> int:
     monitor = Monitor(cfg, store)
     app = create_app(cfg, store, monitor)
 
+    kwargs = {"host": cfg.host, "port": cfg.port, "threads": 12, "ident": "Headroom",
+              "clear_untrusted_proxy_headers": True}
+    if cfg.host in ("127.0.0.1", "::1"):
+        kwargs["trusted_proxy"] = "127.0.0.1"
+        kwargs["trusted_proxy_count"] = 1
+        kwargs["trusted_proxy_headers"] = "x-forwarded-for x-forwarded-proto x-forwarded-host"
+    server = create_server(app, **kwargs)
+    shutdown_sig = []
+
     def _shutdown(signum, frame):
-        log.info("Received signal %s, shutting down", signum)
-        monitor.stop()
-        sys.exit(0)
+        shutdown_sig.append(signum)
+        try:
+            server.close()
+        except Exception:
+            pass
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
@@ -101,8 +112,13 @@ def main(argv=None) -> int:
     monitor.start()
     log.info("Headroom %s listening on http://%s:%d%s/", __version__,
              cfg.host, cfg.port, cfg.base_url)
-    serve(app, host=cfg.host, port=cfg.port, threads=12, ident="Headroom",
-          clear_untrusted_proxy_headers=True)
+    try:
+        server.run()
+    finally:
+        if shutdown_sig:
+            log.info("Received signal %s, shutting down", shutdown_sig[0])
+        monitor.stop()
+        store.close()
     return 0
 
 

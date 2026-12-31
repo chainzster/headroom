@@ -171,7 +171,7 @@ def load_config(path: Optional[str] = None) -> Config:
             "Config file not found: %s (copy config.example.ini there and edit it)" % path
         )
 
-    parser = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    parser = configparser.ConfigParser(comment_prefixes=(";", "#"))
     try:
         with open(path, encoding="utf-8") as fh:
             parser.read_file(fh)
@@ -187,7 +187,7 @@ def load_config(path: Optional[str] = None) -> Config:
             return fallback
         try:
             if conv is bool:
-                return parser.getboolean(section, key)
+                return parser.getboolean(section, key, raw=True)
             return conv(raw)
         except ValueError as exc:
             raise ConfigError("[%s] %s: invalid value %r" % (section, key, raw)) from exc
@@ -345,3 +345,24 @@ def validate(cfg: Config) -> None:
                 raise ConfigError("[%s] url and api_key are required when library source is live" % section)
     if bool(cfg.username) != bool(cfg.password_hash):
         raise ConfigError("[auth] set both username and password_hash, or neither")
+    if cfg.password_hash and "$" not in cfg.password_hash:
+        raise ConfigError("[auth] password_hash does not look like a Werkzeug password hash")
+    if cfg.origin:
+        from urllib.parse import urlsplit
+        parts = urlsplit(cfg.origin)
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            raise ConfigError("[auth] origin must be an http:// or https:// URL")
+    if cfg.rp_id:
+        import re
+        if not re.match(r"^[a-z0-9.-]+$", cfg.rp_id) or cfg.rp_id.startswith(".") or cfg.rp_id.endswith("."):
+            raise ConfigError("[auth] rp_id must be a valid domain name without scheme or port")
+    if cfg.base_url and (".." in cfg.base_url or any(ch.isspace() for ch in cfg.base_url)):
+        raise ConfigError("[server] base_url must not contain '..' or whitespace")
+    if cfg.quota_command:
+        import shlex
+        try:
+            tokens = shlex.split(cfg.quota_command)
+        except ValueError as exc:
+            raise ConfigError("[monitor] quota_command is invalid: %s" % exc) from exc
+        if not tokens:
+            raise ConfigError("[monitor] quota_command must not be empty")

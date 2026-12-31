@@ -70,17 +70,18 @@
     if (s.monitor && s.monitor.storage_error) msgs.push("Could not save reading: " + s.monitor.storage_error);
     if (r) {
       $("free").textContent = fmtBytes(r.free);
-      $("percent").textContent = r.percent.toFixed(1) + "%";
-      fill.style.width = Math.min(100, r.percent) + "%";
+      var pct = typeof r.percent === "number" && isFinite(r.percent) ? r.percent : null;
+      $("percent").textContent = pct !== null ? pct.toFixed(1) + "%" : "–";
+      fill.style.width = pct !== null ? Math.min(100, pct) + "%" : "0%";
       $("used-of").textContent = fmtBytes(r.used) + " of " + fmtBytes(r.total) + " used";
       $("used").textContent = fmtBytes(r.used);
       $("total").textContent = fmtBytes(r.total);
       $("chg24").textContent = fmtChange(s.change["24h"]);
       $("chg7").textContent = fmtChange(s.change["7d"]);
       $("updated").textContent = "Last reading " + ago(r.ts) + " (" + fmtTime(r.ts, true) + ")";
-      document.title = r.percent.toFixed(0) + "% · Headroom";
+      document.title = (pct !== null ? pct.toFixed(0) + "% · " : "") + "Headroom";
       if (lvl === "warning" || lvl === "high" || lvl === "critical") {
-        msgs.unshift(info.text + ": " + r.percent.toFixed(1) + "% of your allocation is used (threshold " +
+        msgs.unshift(info.text + ": " + (pct !== null ? pct.toFixed(1) + "%" : "unknown") + " of your allocation is used (threshold " +
           thresholds[lvl] + "%). " + fmtBytes(r.free) + " remaining.");
       }
     } else {
@@ -298,15 +299,20 @@
     list.innerHTML = items.map(function (x) { return row(x.name, x.bytes, lst.bytes, max, x.opts); }).join("");
   }
 
+  var dirsReqId = 0;
   function loadDirs() {
-    return getJSON("api/directories?path=" + encodeURIComponent(dirPath())).then(renderDirs);
+    var ticket = ++dirsReqId;
+    return getJSON("api/directories?path=" + encodeURIComponent(dirPath())).then(function (d) {
+      if (ticket !== dirsReqId) return;
+      renderDirs(d);
+    });
   }
 
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest && ev.target.closest("#dirs [data-path], #dirs-crumbs [data-path]");
     if (b) openDir(b.getAttribute("data-path"));
   });
-  window.addEventListener("popstate", loadDirs);
+  window.addEventListener("popstate", function () { loadDirs().catch(function () {}); });
 
 
   /* ---------- space you could free ---------- */
@@ -422,8 +428,13 @@
     box.innerHTML = html;
   }
 
+  var reclaimReqId = 0;
   function loadReclaim() {
-    return getJSON("api/reclaim").then(renderReclaim);
+    var ticket = ++reclaimReqId;
+    return getJSON("api/reclaim").then(function (d) {
+      if (ticket !== reclaimReqId) return;
+      renderReclaim(d);
+    });
   }
 
   $("reclaim").addEventListener("click", function (ev) {
@@ -431,7 +442,7 @@
     if (!b) return;
     var id = b.getAttribute("data-more");
     expanded[id] = !expanded[id];
-    loadReclaim();
+    loadReclaim().catch(function () {});
   });
 
   var pollTimer;
@@ -441,10 +452,12 @@
       getJSON("api/reclaim").then(function (d) {
         renderReclaim(d);
         if (d.scanning) pollScan(); else {
-          loadDirs();
-          getJSON("api/status").then(renderStatus);
-          loadHistory();
+          loadDirs().catch(function () {});
+          getJSON("api/status").then(renderStatus).catch(function () {});
+          loadHistory().catch(function () {});
         }
+      }).catch(function () {
+        pollScan();
       });
     }, 5000);
   }
@@ -455,8 +468,8 @@
     fetch("api/rescan", { method: "POST", credentials: "same-origin", headers: { "X-Headroom": "1" } })
       .then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
-        getJSON("api/status").then(renderStatus);
-        loadHistory();
+        getJSON("api/status").then(renderStatus).catch(function () {});
+        loadHistory().catch(function () {});
         pollScan();
       })
       .catch(function (e) { btn.disabled = false; btn.textContent = "Rescan now"; $("reclaim-meta").textContent = "Could not start scan: " + e.message; });

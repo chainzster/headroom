@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from .servarr import ArrClient
+import urllib.parse
+
+from .servarr import ArrClient, ServiceError
+
+
+def _safe_cover_name(filename: str) -> str:
+    name = str(filename or "")
+    if not name or "/" in name or "\\" in name or "?" in name or "#" in name or name in (".", ".."):
+        raise ServiceError("Sonarr", "Invalid poster filename")
+    return urllib.parse.quote(name, safe="")
 
 
 class Sonarr(ArrClient):
@@ -15,7 +24,7 @@ class Sonarr(ArrClient):
         return list(self.get("/api/v3/series", {"includeSeasonImages": "true"}) or [])
 
     def poster(self, series_id: int, filename: str = "poster-500.jpg") -> tuple:
-        return self.get_bytes("/api/v3/mediacover/%d/%s" % (int(series_id), filename))
+        return self.get_bytes("/api/v3/mediacover/%d/%s" % (int(series_id), _safe_cover_name(filename)))
 
     def series_one(self, series_id: int) -> Dict:
         return dict(self.get("/api/v3/series/%d" % int(series_id)) or {})
@@ -50,10 +59,21 @@ class Sonarr(ArrClient):
         return rows
 
     def queue(self) -> List[Dict]:
-        data = self.get("/api/v3/queue", {"pageSize": 200}) or {}
-        if isinstance(data, dict):
-            return list(data.get("records") or [])
-        return list(data or [])
+        page_size = 200
+        records: List[Dict] = []
+        for page in range(1, 21):
+            query: Dict[str, Any] = {"pageSize": page_size}
+            if page > 1:
+                query["page"] = page
+            data = self.get("/api/v3/queue", query) or {}
+            if not isinstance(data, dict):
+                return list(data or [])
+            chunk = list(data.get("records") or [])
+            records.extend(chunk)
+            total = int(data.get("totalRecords") or 0)
+            if not chunk or len(chunk) < page_size or (total and len(records) >= total):
+                break
+        return records
 
     def delete_episode_file(self, file_id: int) -> Any:
         return self.delete("/api/v3/episodefile/%d" % int(file_id))

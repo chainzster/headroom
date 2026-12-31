@@ -106,10 +106,55 @@ def _chmod_private(path: Path) -> None:
         pass
 
 
+def validate_endpoint(url: str) -> Optional[str]:
+    """Return an error message if a Web Push endpoint URL is unsafe, else None."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+    text = str(url or "").strip()
+    if not text:
+        return "Push endpoint is empty."
+    if len(text) > 2048:
+        return "Push endpoint URL is too long."
+    parts = urlsplit(text)
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return "Push endpoint must be a valid https:// URL."
+    host = parts.hostname.strip().lower().strip("[]")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return "Push endpoint host is not allowed."
+    try:
+        addr = ipaddress.ip_address(host)
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
+            return "Push endpoint address is not allowed."
+        return None
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return None
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return "Push endpoint address is not allowed."
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
+            return "Push endpoint address is not allowed."
+    return None
+
+
 def send_one(data_dir: str, subscription: Dict[str, Any], payload: Dict[str, Any], subject: str = "") -> int:
     """Send one notification. Returns the HTTP status, or 0 on a transport error."""
+    endpoint = str(subscription.get("endpoint") or "")
+    bad = validate_endpoint(endpoint)
+    if bad:
+        log.warning("Refusing Web Push endpoint: %s", bad)
+        return 0
     info = {
-        "endpoint": subscription["endpoint"],
+        "endpoint": endpoint,
         "keys": {"p256dh": subscription["p256dh"], "auth": subscription["auth"]},
     }
     try:

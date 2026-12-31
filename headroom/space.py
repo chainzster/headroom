@@ -19,12 +19,23 @@ def folder_bytes(path: str, seen: Optional[Set[Inode]] = None) -> int:
         seen = set()
     if not path or not os.path.isdir(path):
         return 0
+    try:
+        root_dev = os.lstat(path).st_dev
+    except OSError:
+        return 0
     total = 0
     for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-        dirnames[:] = [
-            name for name in dirnames
-            if not os.path.islink(os.path.join(dirpath, name))
-        ]
+        keep_dirs = []
+        for name in dirnames:
+            child = os.path.join(dirpath, name)
+            try:
+                cinfo = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISLNK(cinfo.st_mode) or cinfo.st_dev != root_dev:
+                continue
+            keep_dirs.append(name)
+        dirnames[:] = keep_dirs
         for name in filenames:
             full = os.path.join(dirpath, name)
             try:
@@ -59,11 +70,22 @@ def inode_map(roots: Iterable[str]) -> Dict[Inode, int]:
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
+        try:
+            root_dev = os.lstat(root).st_dev
+        except OSError:
+            continue
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = [
-                name for name in dirnames
-                if not os.path.islink(os.path.join(dirpath, name))
-            ]
+            keep_dirs = []
+            for name in dirnames:
+                child = os.path.join(dirpath, name)
+                try:
+                    cinfo = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(cinfo.st_mode) or cinfo.st_dev != root_dev:
+                    continue
+                keep_dirs.append(name)
+            dirnames[:] = keep_dirs
             for name in filenames:
                 full = os.path.join(dirpath, name)
                 try:
@@ -79,13 +101,25 @@ def inode_map(roots: Iterable[str]) -> Dict[Inode, int]:
 
 
 def paths_under(paths: Iterable[str], roots: Sequence[str]) -> bool:
-    for path in paths:
-        real = os.path.realpath(path) if path else ""
-        for root in roots:
-            base = os.path.realpath(root)
-            if real == base or real.startswith(base + os.sep):
-                return True
-    return False
+    targets = [p for p in paths]
+    if not targets:
+        return False
+    bases = []
+    for root in roots or ():
+        if not root:
+            continue
+        base = os.path.realpath(root)
+        prefix = base if base == os.sep else base + os.sep
+        bases.append((base, prefix))
+    if not bases:
+        return False
+    for path in targets:
+        if not path:
+            return False
+        real = os.path.realpath(path)
+        if not any(real == base or real.startswith(prefix) for base, prefix in bases):
+            return False
+    return True
 
 
 def _size(info: os.stat_result) -> int:

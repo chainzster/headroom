@@ -19,8 +19,15 @@
   <script>
     try {
       var savedTheme = localStorage.getItem("headroom.theme");
-      if (savedTheme === "light" || savedTheme === "dark") document.documentElement.setAttribute("data-theme", savedTheme);
-      else document.documentElement.removeAttribute("data-theme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
+        var tc = document.createElement("meta");
+        tc.setAttribute("name", "theme-color");
+        tc.setAttribute("content", savedTheme === "dark" ? "#000000" : "#f2f2f7");
+        document.head.appendChild(tc);
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+      }
     } catch (err) {}
   </script>
 </head>

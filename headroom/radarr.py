@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from .servarr import ArrClient
+import urllib.parse
+
+from .servarr import ArrClient, ServiceError
+
+
+def _safe_cover_name(filename: str) -> str:
+    name = str(filename or "")
+    if not name or "/" in name or "\\" in name or "?" in name or "#" in name or name in (".", ".."):
+        raise ServiceError("Radarr", "Invalid poster filename")
+    return urllib.parse.quote(name, safe="")
 
 
 class Radarr(ArrClient):
@@ -18,7 +27,7 @@ class Radarr(ArrClient):
         return list(self.get("/api/v3/collection") or [])
 
     def poster(self, movie_id: int, filename: str = "poster-500.jpg") -> tuple:
-        return self.get_bytes("/api/v3/mediacover/%d/%s" % (int(movie_id), filename))
+        return self.get_bytes("/api/v3/mediacover/%d/%s" % (int(movie_id), _safe_cover_name(filename)))
 
     def movie_files(self) -> List[Dict]:
         return list(self.get("/api/v3/moviefile") or [])
@@ -36,10 +45,21 @@ class Radarr(ArrClient):
         return self.delete("/api/v3/moviefile/%d" % int(file_id))
 
     def queue(self) -> List[Dict]:
-        data = self.get("/api/v3/queue", {"pageSize": 200}) or {}
-        if isinstance(data, dict):
-            return list(data.get("records") or [])
-        return list(data or [])
+        page_size = 200
+        records: List[Dict] = []
+        for page in range(1, 21):
+            query: Dict[str, Any] = {"pageSize": page_size}
+            if page > 1:
+                query["page"] = page
+            data = self.get("/api/v3/queue", query) or {}
+            if not isinstance(data, dict):
+                return list(data or [])
+            chunk = list(data.get("records") or [])
+            records.extend(chunk)
+            total = int(data.get("totalRecords") or 0)
+            if not chunk or len(chunk) < page_size or (total and len(records) >= total):
+                break
+        return records
 
     def root_folders(self) -> List[Dict]:
         return list(self.get("/api/v3/rootfolder") or [])

@@ -16,6 +16,7 @@ Restart=on-failure
 RestartSec=15
 # Be a good neighbour on a shared server.
 Nice=10
+UMask=0077
 Environment=PYTHONUNBUFFERED=1
 StandardOutput=append:%h/.local/share/headroom/service.log
 StandardError=append:%h/.local/share/headroom/service.log

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -195,10 +196,19 @@ class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._cache_gen = 0
         self._state_cache = None
         self._meta_cache = None
         self._blob_cache = None
+        self._local = threading.local()
+        self._conns = []
+        self._conns_lock = threading.Lock()
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -264,22 +274,56 @@ class Store:
                 "created_at INTEGER NOT NULL, "
                 "updated_at INTEGER NOT NULL)"
             )
+            db.commit()
+            try:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local = threading.local()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        db = getattr(self._local, "db", None)
+        if db is not None:
+            return db
+        db = sqlite3.connect(str(self.path), timeout=30)
+        db.execute("PRAGMA busy_timeout=30000")
+        mode = db.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        self._local.db = db
+        with self._conns_lock:
+            self._conns.append(db)
+        return db
 
     @contextmanager
     def _connect(self):
-        db = sqlite3.connect(str(self.path), timeout=30)
+        db = self._get_conn()
         try:
-            db.execute("PRAGMA busy_timeout=30000")
-            # journal_mode=WAL needs a lock. Skip it once the database is in WAL,
-            # so readers do not fail while a long write holds the database.
-            mode = db.execute("PRAGMA journal_mode").fetchone()
-            if not mode or str(mode[0]).lower() != "wal":
-                db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=NORMAL")
             yield db
-            db.commit()
-        finally:
-            db.close()
+            if db.in_transaction:
+                db.commit()
+        except Exception:
+            if db.in_transaction:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            raise
 
     # -- readings -----------------------------------------------------------
 
@@ -488,13 +532,17 @@ class Store:
                 db.execute("UPDATE library_state SET has_payloads = 1 WHERE id = 1")
 
     def _clear_library_cache(self) -> None:
-        self._state_cache = None
-        self._meta_cache = None
-        self._blob_cache = None
+        with self._cache_lock:
+            self._cache_gen += 1
+            self._state_cache = None
+            self._meta_cache = None
+            self._blob_cache = None
 
     def _read_blobs(self) -> Dict:
-        if self._blob_cache is not None:
-            return self._blob_cache
+        with self._cache_lock:
+            if self._blob_cache is not None:
+                return self._blob_cache
+            gen = self._cache_gen
         with self._connect() as db:
             row = db.execute(
                 "SELECT payloads, movies, series, poster_index FROM library_blobs WHERE id = 1"
@@ -505,11 +553,14 @@ class Store:
             "series": json.loads(row[2]) if row and row[2] else None,
             "poster_index": json.loads(row[3]) if row and row[3] else None,
         }
-        self._blob_cache = blobs
+        with self._cache_lock:
+            if self._cache_gen == gen:
+                self._blob_cache = blobs
         return blobs
 
     def poster_index(self) -> Optional[Dict]:
-        blobs = self._blob_cache
+        with self._cache_lock:
+            blobs = self._blob_cache
         if blobs is not None:
             return blobs.get("poster_index")
         with self._connect() as db:
@@ -519,8 +570,10 @@ class Store:
         return json.loads(row[0])
 
     def library_state(self) -> Optional[Dict]:
-        if self._state_cache is not None:
-            return self._state_cache
+        with self._cache_lock:
+            if self._state_cache is not None:
+                return dict(self._state_cache)
+            gen = self._cache_gen
         meta = self.library_meta()
         if meta is None:
             blobs = self._read_blobs()
@@ -534,33 +587,23 @@ class Store:
         state["series"] = blobs.get("series")
         state["poster_index"] = blobs.get("poster_index")
         state["has_payloads"] = state.get("payloads") is not None or bool(state.get("has_payloads"))
-        self._state_cache = state
-        return state
+        with self._cache_lock:
+            if self._cache_gen == gen:
+                self._state_cache = state
+        return dict(state)
 
-    def library_meta(self) -> Optional[Dict]:
-        """Library state without the payloads, movies and series blobs."""
-        if self._meta_cache is not None:
-            return self._meta_cache
-        if self._state_cache is not None:
-            state = dict(self._state_cache)
-            state["has_payloads"] = state.get("payloads") is not None or bool(state.get("has_payloads"))
-            state["payloads"] = None
-            state["movies"] = None
-            state["series"] = None
-            self._meta_cache = state
-            return state
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT has_payloads, synced_at, full_at, kind, calls, "
-                "duration, error, failures, next_at, refresh_at, hourly_at, library_at, "
-                "daily_day, movie_count, movie_bytes, series_count, series_bytes, "
-                "history_latest, dirty, history_cursor, history_complete, "
-                "history_max_id, history_source, plex_source, view "
-                "FROM library_state WHERE id = 1"
-            ).fetchone()
+    def _read_meta_unlocked(self, db: sqlite3.Connection) -> Optional[Dict]:
+        row = db.execute(
+            "SELECT has_payloads, synced_at, full_at, kind, calls, "
+            "duration, error, failures, next_at, refresh_at, hourly_at, library_at, "
+            "daily_day, movie_count, movie_bytes, series_count, series_bytes, "
+            "history_latest, dirty, history_cursor, history_complete, "
+            "history_max_id, history_source, plex_source, view "
+            "FROM library_state WHERE id = 1"
+        ).fetchone()
         if not row:
             return None
-        state = {
+        return {
             "payloads": None, "movies": None, "series": None,
             "has_payloads": bool(row[0]),
             "synced_at": row[1], "full_at": row[2], "kind": row[3],
@@ -574,8 +617,29 @@ class Store:
             "history_max_id": row[21], "history_source": row[22], "plex_source": row[23],
             "view": json.loads(row[24]) if row[24] else None,
         }
-        self._meta_cache = state
-        return state
+
+    def library_meta(self) -> Optional[Dict]:
+        """Library state without the payloads, movies and series blobs."""
+        with self._cache_lock:
+            if self._meta_cache is not None:
+                return dict(self._meta_cache)
+            if self._state_cache is not None:
+                state = dict(self._state_cache)
+                state["has_payloads"] = state.get("payloads") is not None or bool(state.get("has_payloads"))
+                state["payloads"] = None
+                state["movies"] = None
+                state["series"] = None
+                self._meta_cache = state
+                return dict(state)
+            gen = self._cache_gen
+        with self._connect() as db:
+            state = self._read_meta_unlocked(db)
+        if state is None:
+            return None
+        with self._cache_lock:
+            if self._cache_gen == gen:
+                self._meta_cache = state
+        return dict(state)
 
     def _empty_library_state(self) -> Dict:
         return {
@@ -595,54 +659,64 @@ class Store:
         for key in ("payloads", "movies", "series", "poster_index"):
             if key in fields:
                 blob_updates[key] = fields.pop(key)
-        self._clear_library_cache()
-        current = self.library_meta() or self._empty_library_state()
-        current.update(fields)
-        if "payloads" in blob_updates:
-            current["has_payloads"] = 1 if blob_updates["payloads"] is not None else 0
-        with self._lock, self._connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO library_state "
-                "(id, payloads, movies, series, synced_at, full_at, kind, calls, "
-                "duration, error, failures, next_at, refresh_at, hourly_at, library_at, "
-                "daily_day, movie_count, movie_bytes, series_count, series_bytes, "
-                "history_latest, dirty, history_cursor, history_complete, "
-                "history_max_id, history_source, plex_source, view, has_payloads) "
-                "VALUES (1, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    current["synced_at"], current["full_at"], current["kind"],
-                    current["calls"], current["duration"], current["error"],
-                    int(current["failures"] or 0), current["next_at"], current["refresh_at"],
-                    current.get("hourly_at"), current.get("library_at"), current.get("daily_day"),
-                    current.get("movie_count"), current.get("movie_bytes"),
-                    current.get("series_count"), current.get("series_bytes"),
-                    current.get("history_latest"), current.get("dirty"),
-                    int(current.get("history_cursor") or 0),
-                    int(current.get("history_complete") or 0),
-                    int(current.get("history_max_id") or 0),
-                    current.get("history_source"), current.get("plex_source"),
-                    json.dumps(current["view"]) if current.get("view") is not None else None,
-                    int(current.get("has_payloads") or 0),
-                ),
-            )
-            if blob_updates:
-                row = db.execute(
-                    "SELECT payloads, movies, series, poster_index FROM library_blobs WHERE id = 1"
-                ).fetchone()
-                stored = {
-                    "payloads": row[0] if row else None,
-                    "movies": row[1] if row else None,
-                    "series": row[2] if row else None,
-                    "poster_index": row[3] if row else None,
-                }
-                for key, value in blob_updates.items():
-                    stored[key] = json.dumps(value) if value is not None else None
+        # Auto-invalidate poster_index whenever library data changes unless explicitly supplied.
+        if ("poster_index" not in blob_updates
+                and any(k in blob_updates for k in ("payloads", "movies", "series"))):
+            blob_updates["poster_index"] = None
+        with self._lock:
+            with self._connect() as db:
+                current = self._read_meta_unlocked(db) or self._empty_library_state()
+                current.update(fields)
+                if "payloads" in blob_updates:
+                    current["has_payloads"] = 1 if blob_updates["payloads"] is not None else 0
                 db.execute(
-                    "INSERT OR REPLACE INTO library_blobs "
-                    "(id, payloads, movies, series, poster_index) VALUES (1, ?, ?, ?, ?)",
-                    (stored["payloads"], stored["movies"], stored["series"], stored["poster_index"]),
+                    "INSERT OR REPLACE INTO library_state "
+                    "(id, payloads, movies, series, synced_at, full_at, kind, calls, "
+                    "duration, error, failures, next_at, refresh_at, hourly_at, library_at, "
+                    "daily_day, movie_count, movie_bytes, series_count, series_bytes, "
+                    "history_latest, dirty, history_cursor, history_complete, "
+                    "history_max_id, history_source, plex_source, view, has_payloads) "
+                    "VALUES (1, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        current["synced_at"], current["full_at"], current["kind"],
+                        current["calls"], current["duration"], current["error"],
+                        int(current["failures"] or 0), current["next_at"], current["refresh_at"],
+                        current.get("hourly_at"), current.get("library_at"), current.get("daily_day"),
+                        current.get("movie_count"), current.get("movie_bytes"),
+                        current.get("series_count"), current.get("series_bytes"),
+                        current.get("history_latest"), current.get("dirty"),
+                        int(current.get("history_cursor") or 0),
+                        int(current.get("history_complete") or 0),
+                        int(current.get("history_max_id") or 0),
+                        current.get("history_source"), current.get("plex_source"),
+                        json.dumps(current["view"]) if current.get("view") is not None else None,
+                        int(current.get("has_payloads") or 0),
+                    ),
                 )
-        self._clear_library_cache()
+                if blob_updates:
+                    row = db.execute(
+                        "SELECT payloads, movies, series, poster_index FROM library_blobs WHERE id = 1"
+                    ).fetchone()
+                    stored = {
+                        "payloads": row[0] if row else None,
+                        "movies": row[1] if row else None,
+                        "series": row[2] if row else None,
+                        "poster_index": row[3] if row else None,
+                    }
+                    for key, value in blob_updates.items():
+                        stored[key] = json.dumps(value) if value is not None else None
+                    db.execute(
+                        "INSERT OR REPLACE INTO library_blobs "
+                        "(id, payloads, movies, series, poster_index) VALUES (1, ?, ?, ?, ?)",
+                        (stored["payloads"], stored["movies"], stored["series"], stored["poster_index"]),
+                    )
+                db.commit()
+                if blob_updates.get("payloads") is not None:
+                    try:
+                        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error:
+                        pass
+            self._clear_library_cache()
 
     def plex_meta(self, rating_key: str) -> Optional[Dict]:
         with self._connect() as db:
@@ -678,7 +752,20 @@ class Store:
 
     def history_needs_progress(self) -> bool:
         with self._connect() as db:
-            rows = db.execute("SELECT json FROM plex_history").fetchall()
+            try:
+                row = db.execute(
+                    "SELECT 1 FROM plex_history "
+                    "WHERE (json_extract(json, '$.percent_complete') IS NULL "
+                    "       OR json_extract(json, '$.percent_complete') = '') "
+                    "AND (json_extract(json, '$.view_offset') IS NULL "
+                    "     OR json_extract(json, '$.view_offset') = '' "
+                    "     OR json_extract(json, '$.duration') IS NULL "
+                    "     OR json_extract(json, '$.duration') = '') "
+                    "LIMIT 1"
+                ).fetchone()
+                return row is not None
+            except sqlite3.OperationalError:
+                rows = db.execute("SELECT json FROM plex_history").fetchall()
         for raw in rows:
             item = json.loads(raw[0])
             percent = item.get("percent_complete")
@@ -731,6 +818,21 @@ class Store:
                 (ts, json.dumps(entry)),
             )
 
+    def _setting_unlocked(self, db: sqlite3.Connection, key: str, default=None):
+        row = db.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return default
+
+    def _save_setting_unlocked(self, db: sqlite3.Connection, key: str, value) -> None:
+        db.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+            (key, json.dumps(value)),
+        )
+
     def fix_resolved(self) -> Dict[str, int]:
         raw = self.setting("fixes_resolved", {})
         if not isinstance(raw, dict):
@@ -738,41 +840,49 @@ class Store:
         return {str(k): int(v or 0) for k, v in raw.items()}
 
     def mark_fix_resolved(self, item_id: str, synced_at: int) -> None:
-        current = self.fix_resolved()
-        current[str(item_id)] = int(synced_at or 0)
-        self.save_setting("fixes_resolved", current)
+        with self._lock, self._connect() as db:
+            raw = self._setting_unlocked(db, "fixes_resolved", {})
+            current = {str(k): int(v or 0) for k, v in raw.items()} if isinstance(raw, dict) else {}
+            current[str(item_id)] = int(synced_at or 0)
+            self._save_setting_unlocked(db, "fixes_resolved", current)
 
     def prune_fix_resolved(self, synced_at: int) -> None:
-        current = self.fix_resolved()
-        kept = {k: v for k, v in current.items() if v >= int(synced_at or 0)}
-        if len(kept) != len(current):
-            self.save_setting("fixes_resolved", kept)
+        with self._lock, self._connect() as db:
+            raw = self._setting_unlocked(db, "fixes_resolved", {})
+            current = {str(k): int(v or 0) for k, v in raw.items()} if isinstance(raw, dict) else {}
+            kept = {k: v for k, v in current.items() if v >= int(synced_at or 0)}
+            if len(kept) != len(current):
+                self._save_setting_unlocked(db, "fixes_resolved", kept)
 
     def fix_matches(self) -> Dict[str, Dict]:
         raw = self.setting("fixes_matches", {})
         return dict(raw) if isinstance(raw, dict) else {}
 
     def set_fix_match(self, item_id: str, data: Optional[Dict]) -> Dict[str, Dict]:
-        current = self.fix_matches()
-        if data is None:
-            current.pop(str(item_id), None)
-        else:
-            current[str(item_id)] = dict(data)
-        self.save_setting("fixes_matches", current)
-        return current
+        with self._lock, self._connect() as db:
+            raw = self._setting_unlocked(db, "fixes_matches", {})
+            current = dict(raw) if isinstance(raw, dict) else {}
+            if data is None:
+                current.pop(str(item_id), None)
+            else:
+                current[str(item_id)] = dict(data)
+            self._save_setting_unlocked(db, "fixes_matches", current)
+            return current
 
     def fix_ignored(self) -> Dict[str, Dict]:
         raw = self.setting("fixes_ignored", {})
         return dict(raw) if isinstance(raw, dict) else {}
 
     def set_fix_ignored(self, item_id: str, item: Optional[Dict]) -> Dict[str, Dict]:
-        current = self.fix_ignored()
-        if item is None:
-            current.pop(str(item_id), None)
-        else:
-            current[str(item_id)] = dict(item)
-        self.save_setting("fixes_ignored", current)
-        return current
+        with self._lock, self._connect() as db:
+            raw = self._setting_unlocked(db, "fixes_ignored", {})
+            current = dict(raw) if isinstance(raw, dict) else {}
+            if item is None:
+                current.pop(str(item_id), None)
+            else:
+                current[str(item_id)] = dict(item)
+            self._save_setting_unlocked(db, "fixes_ignored", current)
+            return current
 
     def fix_lookup_cache(self) -> Dict[str, Dict]:
         raw = self.setting("fixes_lookup_cache", {})
@@ -1041,6 +1151,10 @@ class Store:
                 "ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, "
                 "label = excluded.label, updated_at = excluded.updated_at",
                 (endpoint, p256dh, auth, label, now, now),
+            )
+            db.execute(
+                "DELETE FROM push_subscriptions WHERE id NOT IN ("
+                "SELECT id FROM push_subscriptions ORDER BY updated_at DESC, id DESC LIMIT 20)"
             )
 
     def delete_push_subscription(self, endpoint: str) -> None:

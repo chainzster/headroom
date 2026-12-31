@@ -128,7 +128,19 @@ def walk(root, depth=4, excludes=(), watch=(), junk=(), top_files=25,
     seen = 0
     previous = previous or {}
     prev_dirs = previous.get("dirs") or {}
+    prev_has_child = {k.rpartition("/")[0] for k in prev_dirs if "/" in k}
+    prev_videos_by_dir = {}
+    for vrow in previous.get("videos") or []:
+        if vrow and "/" in vrow[0]:
+            prev_videos_by_dir.setdefault(vrow[0].rpartition("/")[0], []).append(vrow)
+    watch_ancestors = set()
+    for wr in watch_rel:
+        cur = wr
+        while cur:
+            watch_ancestors.add(cur)
+            cur = cur.rpartition("/")[0]
     skipped = set()
+    skipped_links = set()
 
     stack = [(root, "", False)]
     while stack:
@@ -141,23 +153,6 @@ def walk(root, depth=4, excludes=(), watch=(), junk=(), top_files=25,
             errors += 1
             continue
         mtimes[rel] = dir_mtime
-        cached = prev_dirs.get(rel)
-        # A directory whose mtime is unchanged still has the same names. File
-        # growth does not change the directory mtime, so watch folders and
-        # anything that held a hard link last time are always walked.
-        if (cached and int(cached.get("mtime") or -1) == dir_mtime
-                and rel and rel not in watch_rel and not cached.get("links")
-                and not any(rel == w or rel.startswith(w + "/") or w.startswith(rel + "/")
-                            for w in watch_rel)):
-            own[rel] = [int(cached.get("bytes") or 0), int(cached.get("freeable") or 0),
-                        int(cached.get("size") or cached.get("bytes") or 0)]
-            skipped.add(rel)
-            for video in previous.get("videos") or []:
-                vrel = video[0] if isinstance(video, (list, tuple)) else video.get("path")
-                if vrel == rel or str(vrel).startswith(rel + "/"):
-                    videos.append(video if isinstance(video, (list, tuple)) else
-                                  [video.get("path"), video.get("bytes"), video.get("mtime")])
-            continue
         try:
             it = os.scandir(path)
         except OSError:
@@ -182,7 +177,6 @@ def walk(root, depth=4, excludes=(), watch=(), junk=(), top_files=25,
                 if is_dir:
                     if st.st_dev != dev:
                         continue
-                    own[crel] = [size, size, size]
                     cj = in_junk
                     if not in_junk:
                         for pat, label in junk:
@@ -190,6 +184,29 @@ def walk(root, depth=4, excludes=(), watch=(), junk=(), top_files=25,
                                 junk_roots[crel] = label
                                 cj = True
                                 break
+                    prev = prev_dirs.get(crel)
+                    cmtime = int(st.st_mtime)
+                    junk_possible = any(
+                        pat.startswith(crel + "/") or "*" in pat or "?" in pat
+                        for pat, _label in junk
+                    )
+                    if (prev and crel not in prev_has_child and not prev.get("links")
+                            and cmtime == int(prev.get("mtime") or -1)
+                            and not cj and not junk_possible
+                            and crel not in watch_rel and crel not in watch_ancestors):
+                        own[crel] = [int(prev.get("bytes") or 0),
+                                     int(prev.get("freeable") or 0),
+                                     int(prev.get("size") or 0)]
+                        mtimes[crel] = cmtime
+                        skipped.add(crel)
+                        if prev.get("links"):
+                            skipped_links.add(crel)
+                        for vrow in prev_videos_by_dir.get(crel, ()):
+                            videos.append(vrow)
+                        if entries_out is not None:
+                            entries_out.append([name, True, None, None, st.st_mtime])
+                        continue
+                    own[crel] = [size, size, size]
                     stack.append((entry.path, crel, cj))
                     if entries_out is not None:
                         entries_out.append([name, True, None, None, st.st_mtime])
@@ -199,6 +216,9 @@ def walk(root, depth=4, excludes=(), watch=(), junk=(), top_files=25,
                 if entries_out is not None:
                     entries_out.append([name, False, size, size if nlink == 1 else 0,
                                         st.st_mtime])
+                lower = name.lower()
+                if lower.endswith(VIDEO_EXT) or lower.endswith(".part"):
+                    videos.append([crel, size, int(st.st_mtime)])
                 if nlink > 1:
                     link_dirs.add(rel)
                     key = (st.st_dev, st.st_ino)
@@ -212,9 +232,6 @@ def walk(root, depth=4, excludes=(), watch=(), junk=(), top_files=25,
                     acc[0] += size
                     acc[1] += size
                     acc[2] += size
-                lower = name.lower()
-                if lower.endswith(VIDEO_EXT) or lower.endswith(".part"):
-                    videos.append([crel, size, int(st.st_mtime)])
                 if top_files:
                     item = (size, crel, nlink)
                     if len(largest) < top_files:

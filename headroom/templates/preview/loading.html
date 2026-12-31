@@ -19,7 +19,7 @@
   padding: calc(28px + env(safe-area-inset-top)) 20px 100px;
   background: var(--bg); overflow: hidden;
 }
-@media (min-width: 900px) { .skeleton-screen { left: 258px; padding-left: 40px; } }
+@media (min-width: 860px) { .skeleton-screen { left: 258px; padding-left: 40px; } }
 .sk {
   background: linear-gradient(90deg, var(--fill) 25%, var(--fill-strong) 37%, var(--fill) 63%);
   background-size: 400% 100%;
@@ -48,13 +48,13 @@
 .sk-lines .short { width: 42%; }
 
 .loading-side{display:none}
-@media(min-width:900px){.loading-side{display:block;position:fixed;inset:0 auto 0 0;width:240px;background:var(--surface);padding:28px 24px}.loading-side strong{display:block;margin-bottom:30px}.loading-side a{display:block;color:var(--text);text-decoration:none;padding:12px 8px;border-radius:10px}.loading-side a:active{opacity:.55}}
+@media(min-width:860px){.loading-side{display:block;position:fixed;inset:0 auto 0 0;width:240px;background:var(--surface);padding:28px 24px}.loading-side strong{display:block;margin-bottom:30px}.loading-side a{display:block;color:var(--text);text-decoration:none;padding:12px 8px;border-radius:10px}.loading-side a:active{opacity:.55}}
 .loading-status{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .loading-error{position:fixed;z-index:70;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;background:var(--bg);text-align:center}
 .loading-error button{font:inherit;padding:12px 22px;border:0;border-radius:12px;background:var(--accent);color:white;cursor:pointer}
 .loading-bottom{display:flex;position:fixed;z-index:40;bottom:0;left:0;right:0;justify-content:space-around;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:var(--surface)}
 .loading-bottom a{padding:12px 6px;color:var(--accent);text-decoration:none;font-size:13px}.loading-bottom a:active{opacity:.55}
-@media(min-width:900px){.loading-bottom{display:none}}
+@media(min-width:860px){.loading-bottom{display:none}}
 @media(max-width:350px){.sk-sunburst{transform:scale(.85)}.sk-charts{gap:12px}}
 @media(prefers-reduced-motion:reduce){.sk,.nav-progress::before{animation:none}}
 </style>
@@ -80,15 +80,26 @@ try {
 {% endfor %}
 </nav>
 <div class="loading-error" data-loading-error role="alert" hidden><p data-loading-message></p><button type="button" data-loading-retry>Try again</button></div>
-<noscript><div class="loading-error"><p>Enable JavaScript to use Headroom, or <a href="{{ request.script_root }}{{ request.path }}?{{ request.query_string.decode('utf-8') }}&amp;_full=1">open this page without the loading screen</a>.</p></div></noscript>
+<noscript><div class="loading-error"><p>Enable JavaScript to use Headroom, or <a href="{{ request.script_root }}{{ request.path }}?{{ request.query_string.decode('utf-8', 'replace') }}&amp;_full=1">open this page without the loading screen</a>.</p></div></noscript>
 <script>
 (function () {
   var retry = document.querySelector("[data-loading-retry]");
   var errorBox = document.querySelector("[data-loading-error]");
+  var activeController = null;
+  var navigatedAway = false;
+  document.addEventListener("click", function (ev) {
+    var link = ev.target && ev.target.closest ? ev.target.closest("nav a[href]") : null;
+    if (link && activeController) {
+      navigatedAway = true;
+      activeController.abort();
+    }
+  });
   function load() {
     errorBox.hidden = true;
+    navigatedAway = false;
     document.querySelector("[data-nav-progress]").hidden = false;
     var controller = window.AbortController ? new AbortController() : null;
+    activeController = controller;
     var timer = controller ? setTimeout(function () { controller.abort(); }, 60000) : null;
     fetch(location.href, {
       credentials: "same-origin",
@@ -106,7 +117,7 @@ try {
       return response.text();
     }).then(function (html) {
       clearTimeout(timer);
-      if (html === null) return;
+      if (html === null || navigatedAway) return;
       // Write a complete document so the page's existing scripts initialize once.
       var parsed = new DOMParser().parseFromString(html, "text/html");
       var external = Array.prototype.slice.call(parsed.querySelectorAll("script[src]"));
@@ -120,6 +131,7 @@ try {
         });
       }));
       return Promise.all(waits).then(function (results) {
+        if (navigatedAway) return;
         external.forEach(function (script, index) {
           var code = results[links.length + index];
           script.removeAttribute("src");
@@ -139,6 +151,7 @@ try {
       });
     }).catch(function (err) {
       clearTimeout(timer);
+      if (navigatedAway) return;
       document.querySelector("[data-nav-progress]").hidden = true;
       document.querySelector("[data-loading-message]").textContent =
         err && err.name === "AbortError" ? "This page took too long to load." : ((err && err.message) || "Couldn’t load this page.");

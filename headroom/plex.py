@@ -29,10 +29,17 @@ def token_near_db(db_path: str) -> str:
     return ""
 
 
+def _safe_id(value: str, label: str = "id") -> str:
+    text = str(value or "").strip()
+    if not text or not text.isdigit():
+        raise ServiceError("Plex", "Invalid Plex %s" % label)
+    return urllib.parse.quote(text, safe="")
+
+
 def refresh_section(base_url: str, token: str, section_id: str, path: str = "") -> None:
     if not base_url or not token or not section_id:
         raise ServiceError("Plex", "Plex refresh needs a server address, token and section")
-    url = base_url.rstrip("/") + "/library/sections/%s/refresh" % urllib.parse.quote(str(section_id))
+    url = base_url.rstrip("/") + "/library/sections/%s/refresh" % _safe_id(section_id, "section")
     if path:
         url += "?" + urllib.parse.urlencode({"path": path})
     request_bytes("Plex", url, headers={"X-Plex-Token": token}, timeout=20, secrets=(token,))
@@ -44,19 +51,24 @@ def _token_from_prefs(path: str) -> str:
     except (OSError, ET.ParseError):
         return ""
     return str(root.attrib.get("PlexOnlineToken") or "")
+
+
 def section_has_file(base_url: str, token: str, section_id: str, path: str, title: str = "") -> Optional[bool]:
-    """Return True if Plex reports a media Part matching path (or basename) in section_id."""
+    """Return True if Plex reports a media Part matching path (or parent+basename) in section_id."""
     if not base_url or not token or not section_id or not path:
         return False
     target = os.path.normcase(os.path.normpath(path))
-    base = os.path.basename(target)
+    target_tail = os.path.join(os.path.basename(os.path.dirname(target)), os.path.basename(target))
     root_url = base_url.rstrip("/")
-    section_url = root_url + "/library/sections/%s/all" % urllib.parse.quote(str(section_id))
+    try:
+        sec = _safe_id(section_id, "section")
+    except ServiceError:
+        return False
+    section_url = root_url + "/library/sections/%s/all" % sec
 
     def fetch(url: str, query=None):
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        # request_bytes returns the response body and its content type.
         raw, _content_type = request_bytes(
             "Plex", url, headers={"X-Plex-Token": token}, timeout=15, secrets=(token,))
         return ET.fromstring(raw)
@@ -75,7 +87,10 @@ def section_has_file(base_url: str, token: str, section_id: str, path: str, titl
                     if not part_file:
                         continue
                     norm = os.path.normcase(os.path.normpath(part_file))
-                    if norm == target or (base and os.path.basename(norm) == base):
+                    if norm == target:
+                        return True
+                    tail = os.path.join(os.path.basename(os.path.dirname(norm)), os.path.basename(norm))
+                    if target_tail and os.path.basename(target) and tail == target_tail:
                         return True
         return False
 
@@ -94,10 +109,14 @@ def section_has_file(base_url: str, token: str, section_id: str, path: str, titl
                 return True
             # Filtered episode results may omit a show whose title Plex matched differently.
             found = {el.attrib.get("grandparentRatingKey") for el in episodes}
+            checked = 0
             for show in shows:
-                key = show.attrib.get("ratingKey")
-                if key and key not in found:
-                    leaves = fetch(root_url + "/library/metadata/%s/allLeaves" % urllib.parse.quote(key))
+                key = str(show.attrib.get("ratingKey") or "").strip()
+                if key and key.isdigit() and key not in found:
+                    if checked >= 5:
+                        break
+                    checked += 1
+                    leaves = fetch(root_url + "/library/metadata/%s/allLeaves" % urllib.parse.quote(key, safe=""))
                     if contains(leaves):
                         return True
         return False

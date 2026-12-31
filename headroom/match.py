@@ -20,7 +20,10 @@ _PUNCT = re.compile(r"[^a-z0-9]+")
 def norm_path(path: str) -> str:
     if not path:
         return ""
-    return os.path.normpath(path).rstrip("/")
+    norm = os.path.normpath(path)
+    if norm == os.sep:
+        return os.sep
+    return norm.rstrip("/")
 
 
 def guid_tokens(value: str) -> List[str]:
@@ -100,18 +103,28 @@ def _index_ids(rows: Iterable[Dict], fields: Dict[str, str]) -> Dict[Tuple[str, 
             if value in (None, "", 0, "0"):
                 continue
             ident = str(value)
-            if kind == "imdb" and not ident.startswith("tt"):
-                ident = "tt" + ident
-            index[(kind, ident.lower() if kind == "imdb" else ident)] = row
+            if kind == "imdb":
+                ident = ident.lower()
+                if not ident.startswith("tt"):
+                    ident = "tt" + ident
+            index[(kind, ident)] = row
     return index
 
 
 def rewrite_path(path: str, mappings: Optional[List[Tuple[str, str]]] = None) -> str:
     text = norm_path(path)
-    for src, dst in mappings or []:
-        src_n, dst_n = norm_path(src), norm_path(dst)
-        if text == src_n or text.startswith(src_n + os.sep):
-            return norm_path(dst_n + text[len(src_n):])
+    if not text or not mappings:
+        return text
+    ordered = sorted(
+        ((norm_path(src), norm_path(dst)) for src, dst in mappings if src and dst is not None),
+        key=lambda pair: -len(pair[0]),
+    )
+    for src_n, dst_n in ordered:
+        if not src_n:
+            continue
+        prefix = src_n if src_n == os.sep else src_n + os.sep
+        if text == src_n or text.startswith(prefix):
+            return norm_path(dst_n.rstrip("/") + text[len(src_n):])
     return text
 
 
@@ -140,10 +153,11 @@ def match_show_path(paths: Iterable[str], by_path: Dict[str, Dict],
 
 
 def match_movie(meta: Dict, movies: List[Dict], by_id: Optional[Dict] = None,
-                by_path: Optional[Dict[str, Dict]] = None) -> Optional[Dict]:
+                by_path: Optional[Dict[str, Dict]] = None,
+                mappings: Optional[List[Tuple[str, str]]] = None) -> Optional[Dict]:
     by_id = by_id or _index_ids(movies, {"tmdb": "tmdbId", "imdb": "imdbId"})
     by_path = by_path or movie_paths(movies)
-    path_hit = match_movie_path(metadata_paths(meta), by_path)
+    path_hit = match_movie_path(metadata_paths(meta), by_path, mappings)
     guid_hit = None
     for kind, ident in guids_from_metadata(meta).items():
         guid_hit = by_id.get((kind, ident))
@@ -155,10 +169,11 @@ def match_movie(meta: Dict, movies: List[Dict], by_id: Optional[Dict] = None,
 
 
 def match_show(meta: Dict, series: List[Dict], by_id: Optional[Dict] = None,
-               by_path: Optional[Dict[str, Dict]] = None) -> Optional[Dict]:
+               by_path: Optional[Dict[str, Dict]] = None,
+               mappings: Optional[List[Tuple[str, str]]] = None) -> Optional[Dict]:
     by_id = by_id or _index_ids(series, {"tvdb": "tvdbId", "imdb": "imdbId", "tmdb": "tmdbId"})
     by_path = by_path or show_paths(series)
-    path_hit = match_show_path(metadata_paths(meta), by_path)
+    path_hit = match_show_path(metadata_paths(meta), by_path, mappings)
     guid_hit = None
     for kind, ident in guids_from_metadata(meta).items():
         guid_hit = by_id.get((kind, ident))
@@ -217,10 +232,15 @@ def match_title_year(title: str, year: Any, items: List[Dict]) -> Tuple[Optional
 
 
 def movie_paths(movies: List[Dict]) -> Dict[str, Dict]:
-    index = {}
+    index: Dict[str, Dict] = {}
+    folder_counts: Dict[str, int] = {}
     for movie in movies:
         folder = norm_path(movie.get("path") or "")
         if folder:
+            folder_counts[folder] = folder_counts.get(folder, 0) + 1
+    for movie in movies:
+        folder = norm_path(movie.get("path") or "")
+        if folder and folder_counts.get(folder, 0) == 1:
             index[folder] = movie
         file_path = norm_path(((movie.get("movieFile") or {}).get("path")) or "")
         if file_path:

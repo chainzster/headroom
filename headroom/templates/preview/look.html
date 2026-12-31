@@ -92,7 +92,7 @@
 {% endif %}
 <ul class="group">
   {% for item in block['items'] %}
-  <li class="look-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes }}"{% if look_kind == 'h264' or look_kind == 'uhd' %} data-swap-candidate{% endif %} data-savings="{{ item.saving_bytes or 0 }}" data-quality="{{ item.quality or '' }}" data-path="">
+  <li class="look-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}"{% if look_kind == 'h264' or look_kind == 'uhd' %} data-swap-candidate{% endif %} data-savings="{{ item.saving_bytes or 0 }}" data-quality="{{ item.quality or '' }}" data-path="{{ item.path or '' }}" data-year="{{ item.year or '' }}" data-codec="{{ item.codec or '' }}" data-added="{{ item.added_ts or '' }}" data-manager="{{ item.manager or '' }}">
     <div class="row look-row">
       {% if look_kind == 'h264' %}
       <label class="check"><input type="checkbox" data-swap value="{{ item.id }}" data-save="{{ item.saving_bytes }}" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}"><span class="sr-only">Select {{ item.title }}</span></label>
@@ -107,7 +107,7 @@
       <button type="button" class="btn btn-small" data-replace data-id="{{ item.id }}" data-efficient="1" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}">Swap</button>
       {% endif %}
     </div>
-    {{ row_menu(item.title or item.name, item.links) }}
+    {% if look_kind != 'music' %}{{ row_menu(item.title or item.name, item.links, item.path or '') }}{% endif %}
     <span data-replace-pending hidden>Downloading smaller version</span>
   </li>
   {% endfor %}

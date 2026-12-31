@@ -11,6 +11,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -32,11 +34,11 @@ from .tautulli import Tautulli, _history_key
 log = logging.getLogger("headroom.library")
 
 _LOCK = threading.Lock()
-_RUNNING = False
+_RUNNING_STORES = set()  # type: set
 _INDEX = {"at": 0, "index": None}  # type: Dict[str, Any]
 _WARM_LOCK = threading.Lock()
-_WARMING = False
-_WARM_AGAIN = None  # type: Optional[Tuple[Config, Any]]
+_WARMING_STORES = set()  # type: set
+_WARM_AGAIN = {}  # type: Dict[str, Tuple[Config, Any, bool]]
 _VIEW_LOCK = threading.Lock()
 _VIEW_CACHE = {"store": None, "view": None, "ready": False}  # type: Dict[str, Any]
 
@@ -63,20 +65,27 @@ def invalidate() -> None:
     model.clear_runtime()
 
 
+def _store_key(store):
+    if store is None:
+        return None
+    return (str(getattr(store, "path", "") or ""), id(store))
+
+
 def publish_view(store, view: Optional[Dict[str, Any]]) -> None:
     """Swap the view page requests read. The rebuild itself never holds this lock."""
     with _VIEW_LOCK:
-        _VIEW_CACHE["store"] = id(store) if store is not None else None
+        _VIEW_CACHE["store"] = _store_key(store)
         _VIEW_CACHE["view"] = view
         _VIEW_CACHE["ready"] = True
 
 
 def _remember_saved_view(store, view: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Keep a loaded saved view unless a rebuild has already published one."""
+    key = _store_key(store)
     with _VIEW_LOCK:
-        if _VIEW_CACHE.get("store") == id(store) and _VIEW_CACHE.get("ready"):
+        if _VIEW_CACHE.get("store") == key and _VIEW_CACHE.get("ready"):
             return _VIEW_CACHE.get("view")
-        _VIEW_CACHE["store"] = id(store)
+        _VIEW_CACHE["store"] = key
         _VIEW_CACHE["view"] = view
         _VIEW_CACHE["ready"] = True
         return view
@@ -111,8 +120,9 @@ def published_view(store) -> Optional[Dict[str, Any]]:
     """Return the in-memory view, loading the saved copy once if needed."""
     if store is None:
         return None
+    key = _store_key(store)
     with _VIEW_LOCK:
-        if _VIEW_CACHE.get("store") == id(store) and _VIEW_CACHE.get("ready"):
+        if _VIEW_CACHE.get("store") == key and _VIEW_CACHE.get("ready"):
             return _VIEW_CACHE.get("view")
     meta = store.library_meta() or {}
     view = meta.get("view")
@@ -131,22 +141,43 @@ def prime_saved_view(cfg: Config, store=None) -> None:
     published_view(store)
 
 
-def start_warm(cfg: Config, store=None) -> None:
+def _warm_key(store) -> str:
+    return str(getattr(store, "path", id(store)))
+
+
+def start_warm(cfg: Config, store=None, force: bool = False, migrate: bool = True) -> None:
     """Rebuild or load the derived view off the request path."""
     if source_of(cfg) != "live" or store is None:
         return
-    threading.Thread(target=warm_library, args=(cfg, store), name="library-warm", daemon=True).start()
-
-
-def warm_library(cfg: Config, store) -> None:
-    """Load the saved page view, and rebuild it when the saved copy is stale."""
-    global _WARMING, _WARM_AGAIN
+    key = _warm_key(store)
     with _WARM_LOCK:
-        if _WARMING:
-            _WARM_AGAIN = (cfg, store)
+        if key in _WARMING_STORES:
+            prev = _WARM_AGAIN.get(key)
+            _WARM_AGAIN[key] = (
+                cfg,
+                store,
+                bool((prev[2] if prev else False) or force),
+                bool((prev[3] if prev else False) or migrate),
+            )
             return
-        _WARMING = True
-        _WARM_AGAIN = None
+    threading.Thread(target=warm_library, args=(cfg, store, force, migrate), name="library-warm", daemon=True).start()
+
+
+def warm_library(cfg: Config, store, force: bool = False, migrate: bool = True) -> None:
+    """Load the saved page view, and rebuild it when the saved copy is stale."""
+    key = _warm_key(store)
+    with _WARM_LOCK:
+        if key in _WARMING_STORES:
+            prev = _WARM_AGAIN.get(key)
+            _WARM_AGAIN[key] = (
+                cfg,
+                store,
+                bool((prev[2] if prev else False) or force),
+                bool((prev[3] if prev else False) or migrate),
+            )
+            return
+        _WARMING_STORES.add(key)
+        _WARM_AGAIN.pop(key, None)
     started = time.time()
     try:
         meta_started = time.time()
@@ -156,7 +187,8 @@ def warm_library(cfg: Config, store) -> None:
         if view_looks_like_fixture(view):
             _discard_fixture_view(store)
             view = None
-        if not _view_fresh(view):
+        scan_dirty = meta.get("dirty") == "scan"
+        if force or scan_dirty or not _view_fresh(view):
             if not meta.get("has_payloads"):
                 log.info("Library warm-up: no library snapshot yet")
                 return
@@ -165,13 +197,16 @@ def warm_library(cfg: Config, store) -> None:
             view = _build_view(payloads, int(time.time()), store, cfg)
             if view is not None:
                 publish_view(store, view)
-                store.save_library_state(view=view)
+                updates: Dict[str, Any] = {"view": view}
+                if scan_dirty:
+                    updates["dirty"] = None
+                store.save_library_state(**updates)
             log.info("Library warm-up: view rebuilt in %.2fs", time.time() - build_started)
         elif not store.item_watch_ready() and meta.get("has_payloads"):
             watch_started = time.time()
             _build_view(load_payloads(store), int(time.time()), store, cfg)
             log.info("Library warm-up: item history ready in %.2fs", time.time() - watch_started)
-        if store is not None:
+        if migrate and store is not None:
             snapshots.migrate_history(store)
         index_started = time.time()
         try:
@@ -183,13 +218,11 @@ def warm_library(cfg: Config, store) -> None:
     except Exception:
         log.exception("Library warm-up failed after %.2fs", time.time() - started)
     finally:
-        again = None
         with _WARM_LOCK:
-            _WARMING = False
-            again = _WARM_AGAIN
-            _WARM_AGAIN = None
+            _WARMING_STORES.discard(key)
+            again = _WARM_AGAIN.pop(key, None)
         if again is not None:
-            start_warm(again[0], again[1])
+            start_warm(again[0], again[1], force=again[2], migrate=again[3])
 
 
 def _view_ready(view: Optional[Dict[str, Any]]) -> bool:
@@ -286,6 +319,9 @@ def _item_watch_rows(page: Dict[str, Any]) -> Dict[str, List]:
     for entry in page.get("entries") or []:
         if entry.get("id"):
             rows[str(entry["id"])] = list(entry.get("watchers") or [])
+        for season in entry.get("seasons") or []:
+            if season.get("id"):
+                rows[str(season["id"])] = list(season.get("watchers") or entry.get("watchers") or [])
     for item in page.get("oversized") or []:
         if item.get("id"):
             rows[str(item["id"])] = list(item.get("watchers") or [])
@@ -293,6 +329,8 @@ def _item_watch_rows(page: Dict[str, Any]) -> Dict[str, List]:
 
 
 _BUILD_LOCK = threading.Lock()
+_DROP_PENDING_LOCK = threading.Lock()
+_DROP_PENDING = {}  # type: Dict[str, Tuple[int, int]]
 
 
 def _build_view(payloads: Dict[str, Any], now: int, store=None, cfg: Optional[Config] = None) -> Optional[Dict[str, Any]]:
@@ -304,6 +342,8 @@ def _build_view(payloads: Dict[str, Any], now: int, store=None, cfg: Optional[Co
         model.set_live(True)
         payloads = _with_disk_movies(cfg, store, dict(payloads or {}))
         payloads = _with_tv_files(payloads)
+        if cfg is not None:
+            payloads["season_overrides.json"] = _season_overrides(cfg)
         from . import fixes
         payloads["library_fixes"] = fixes.enrich_warnings(cfg, store, fixes.detect(payloads, getattr(cfg, "library_path_map", None)))
         model.use_runtime(payloads, int(now))
@@ -320,7 +360,23 @@ def _build_view(payloads: Dict[str, Any], now: int, store=None, cfg: Optional[Co
         view["known_users"] = model.known_users()
         view["category_events"] = payloads.get("category_events.json") or []
         view["library_fixes"] = payloads.get("library_fixes") or {"count": 0, "bytes": 0, "groups": []}
-        if not view_is_acceptable(view, previous):
+        store_key = str(getattr(store, "path", id(store))) if store is not None else ""
+        acceptable = view_is_acceptable(view, previous)
+        if not acceptable and _view_ready(view) and not view_looks_like_fixture(view) and store_key:
+            counts = _library_counts(view)
+            with _DROP_PENDING_LOCK:
+                prev_pending = _DROP_PENDING.get(store_key)
+                if prev_pending == counts:
+                    _DROP_PENDING.pop(store_key, None)
+                    acceptable = True
+                    log.warning("Accepting consistent smaller library view (%d films, %d shows) on second sync",
+                                counts[0], counts[1])
+                else:
+                    _DROP_PENDING[store_key] = counts
+        elif acceptable and store_key:
+            with _DROP_PENDING_LOCK:
+                _DROP_PENDING.pop(store_key, None)
+        if not acceptable:
             films, shows = _library_counts(view)
             log.error(
                 "Rejected rebuilt library view (%d films, %d shows); keeping the last good view",
@@ -412,7 +468,10 @@ def sync_status(cfg: Config, store) -> Dict[str, Any]:
         "refresh is older than %d min. Full reconcile at %s." % (
             max(1, cfg.library_ui_seconds // 60), cfg.library_reconcile_at))
     refresh_at = int(state.get("refresh_at") or 0)
-    can = (time.time() - refresh_at) >= cfg.library_refresh_seconds and not _RUNNING
+    run_key = _warm_key(store) if store is not None else ""
+    with _LOCK:
+        running = run_key in _RUNNING_STORES if run_key else bool(_RUNNING_STORES)
+    can = (time.time() - refresh_at) >= cfg.library_refresh_seconds and not running
     return {
         "live": True, "label": label, "tip": " ".join(bits),
         "can_refresh": can, "synced_at": synced, "error": state.get("error"),
@@ -427,7 +486,7 @@ def due(cfg: Config, store, now: Optional[int] = None) -> bool:
 
 def hourly_due(cfg: Config, store, now: Optional[int] = None) -> bool:
     stamp = int(now if now is not None else time.time())
-    state = store.library_state() or {}
+    state = store.library_meta() or {}
     if state.get("next_at") and stamp < int(state["next_at"]) and state.get("error"):
         return False
     if not state.get("hourly_at"):
@@ -437,9 +496,11 @@ def hourly_due(cfg: Config, store, now: Optional[int] = None) -> bool:
 
 def daily_due(cfg: Config, store, now: Optional[int] = None) -> bool:
     stamp = int(now if now is not None else time.time())
+    state = store.library_meta() or {}
+    if state.get("next_at") and stamp < int(state["next_at"]) and state.get("error"):
+        return False
     local = time.localtime(stamp)
     today = time.strftime("%Y-%m-%d", local)
-    state = store.library_state() or {}
     if state.get("daily_day") == today:
         return False
     hour, minute = [int(part) for part in cfg.library_reconcile_at.split(":")]
@@ -448,8 +509,12 @@ def daily_due(cfg: Config, store, now: Optional[int] = None) -> bool:
 
 def maybe_ui_refresh(cfg: Config, store) -> None:
     """Start a background library refresh if the cached copy is stale. Never blocks the page."""
-    if source_of(cfg) != "live" or store is None or _RUNNING:
+    if source_of(cfg) != "live" or store is None:
         return
+    run_key = _warm_key(store)
+    with _LOCK:
+        if run_key in _RUNNING_STORES:
+            return
     state = store.library_meta() or {}
     if state.get("error") and state.get("next_at") and time.time() < int(state["next_at"]):
         return
@@ -470,13 +535,15 @@ def _ui_job(cfg: Config, store) -> None:
 
 
 def request_refresh(cfg: Config, store) -> Dict[str, Any]:
-    state = store.library_state() or {}
-    last = int(state.get("refresh_at") or 0)
-    wait = cfg.library_refresh_seconds - (time.time() - last)
-    if wait > 0:
-        raise LibraryError("Library", "Refresh is limited to once a minute. Try again in %d seconds." % int(wait + 0.5))
-    if _RUNNING:
-        raise LibraryError("Library", "A library sync is already running.")
+    run_key = _warm_key(store)
+    with _LOCK:
+        if run_key in _RUNNING_STORES:
+            raise LibraryError("Library", "A library sync is already running.")
+        state = store.library_meta() or {}
+        last = int(state.get("refresh_at") or 0)
+        wait = cfg.library_refresh_seconds - (time.time() - last)
+        if wait > 0:
+            raise LibraryError("Library", "Refresh is limited to once a minute. Try again in %d seconds." % int(wait + 0.5))
     store.save_library_state(refresh_at=int(time.time()))
     threading.Thread(target=_refresh_job, args=(cfg, store), name="library-refresh", daemon=True).start()
     return {"ok": True, "started": True}
@@ -520,33 +587,64 @@ def _unchanged(state: Dict, movies: List[Dict], series: List[Dict], latest: str)
     )
 
 
+def _has_pending_metadata(cfg: Config, store, state: Dict, movies_media: List[Dict], shows_media: List[Dict]) -> bool:
+    if cfg.library_metadata_budget <= 0 or localdb.detect_plex(cfg.plex_db_path):
+        return False
+    matched = {str(m.get("_plex_key") or "") for m in (state.get("movies") or [])}
+    matched.update(str(s.get("_plex_key") or "") for s in (state.get("series") or []))
+    for row in list(movies_media or []) + list(shows_media or []):
+        key = str((row or {}).get("rating_key") or "")
+        if key and key not in matched and _metadata_due(store.plex_meta(key), cfg):
+            return True
+    return False
+
+
 def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
     """Movie list and series list, plus history when the API is the source. Then the snapshot."""
-    global _RUNNING
     if source_of(cfg) != "live":
         return {"ok": True, "calls": 0, "duration": 0, "kind": "fixture"}
+    run_key = _warm_key(store)
     with _LOCK:
-        if _RUNNING:
+        if run_key in _RUNNING_STORES:
             return {"ok": False, "calls": 0, "duration": 0, "kind": "busy"}
-        _RUNNING = True
+        _RUNNING_STORES.add(run_key)
     started = time.time()
     servarr.begin_count()
-    state = store.library_state() or {}
+    state = dict(store.library_state() or {})
     try:
         movies = Radarr(cfg.radarr_url, cfg.radarr_api_key).movies()
         _reuse_collections(movies, state.get("movies") or [])
         series = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key).series()
         payloads_before = state.get("payloads") or {}
+        episode_cache_before = {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in (payloads_before.get("sonarr_episodes.json") or {}).items()
+        } if isinstance(payloads_before.get("sonarr_episodes.json"), dict) else (payloads_before.get("sonarr_episodes.json") or {})
         episode_cache = _refresh_episode_cache(
             Sonarr(cfg.sonarr_url, cfg.sonarr_api_key), series,
-            (payloads_before.get("sonarr_episodes.json") or {}), full=False)
+            episode_cache_before, full=False)
         tautulli = Tautulli(cfg.tautulli_url, cfg.tautulli_api_key)
         page, history_done = _pull_history(cfg, store, tautulli, incremental_only=bool(state.get("history_complete")))
         latest = store.history_latest_key()
-        payloads = state.get("payloads")
+        payloads = dict(state.get("payloads") or {}) if state.get("payloads") is not None else None
         movies_media = _payload_rows(payloads, "get_library_media_info_movies.json")
         shows_media = _payload_rows(payloads, "get_library_media_info_shows.json")
         meta_before = servarr.call_count()
+        stamp = int(now if now is not None else time.time())
+        if (bool(state.get("movies") is not None)
+                and _unchanged(state, movies, series, latest)
+                and not page
+                and episode_cache == episode_cache_before
+                and not _has_pending_metadata(cfg, store, state, movies_media, shows_media)):
+            snapshots.capture(cfg, store, stamp, movies=movies, series=series)
+            calls = servarr.call_count()
+            duration = time.time() - started
+            store.save_library_state(
+                hourly_at=stamp, kind="hourly", calls=calls,
+                duration=round(duration, 2), error=None, failures=0, next_at=None,
+            )
+            log.info("Hourly job finished in %.1fs with %d calls; library unchanged", duration, calls)
+            return {"ok": True, "calls": calls, "duration": duration, "kind": "hourly", "unchanged": True}
         if movies_media or shows_media:
             movies_media, shows_media, plex_source, plex_items, plex_sections = _enrich_from_plex(
                 cfg, movies_media, shows_media)
@@ -562,19 +660,14 @@ def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
             )
             payloads["sonarr_episodes.json"] = _attach_plex_file_meta(episode_cache, plex_items, cfg.library_path_map)
             payloads["sonarr_files.json"] = _sonarr_files_from_cache(payloads["sonarr_episodes.json"])
-            state["payloads"] = payloads
         elif page and payloads and payloads.get("get_history.json"):
-            payloads = dict(payloads)
             payloads["get_history.json"] = _wrap(store.history_rows())
             flags = dict(payloads.get("preview_flags.json") or {})
             flags["history_incomplete"] = False
             payloads["preview_flags.json"] = flags
             payloads["sonarr_episodes.json"] = episode_cache
-            state["payloads"] = payloads
         elif payloads is not None:
-            payloads = dict(payloads)
             payloads["sonarr_episodes.json"] = episode_cache
-            state["payloads"] = payloads
         meta_calls = servarr.call_count() - meta_before
         unchanged = (
             bool(state.get("movies") is not None)
@@ -583,9 +676,8 @@ def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
             and _same_matches(state.get("series") or [], series)
             and not page
             and meta_calls == 0
-            and episode_cache == (payloads_before.get("sonarr_episodes.json") or {})
+            and episode_cache == episode_cache_before
         )
-        stamp = int(now if now is not None else time.time())
         if unchanged:
             snapshots.capture(cfg, store, stamp, movies=movies, series=series)
             calls = servarr.call_count()
@@ -597,15 +689,13 @@ def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
             log.info("Hourly job finished in %.1fs with %d calls; library unchanged", duration, calls)
             return {"ok": True, "calls": calls, "duration": duration, "kind": "hourly", "unchanged": True}
         marks = _marks(movies, series, store)
-        store.save_library_state(payloads=state.get("payloads"), movies=movies, series=series)
-        snapshots.capture(cfg, store, stamp, movies=movies, series=series)
-        calls = servarr.call_count()
-        duration = time.time() - started
-        view = _build_view(state.get("payloads") or {}, stamp, store)
+        view = _build_view(payloads or {}, stamp, store, cfg)
         if view is not None:
             publish_view(store, view)
+        calls = servarr.call_count()
+        duration = time.time() - started
         store.save_library_state(
-            payloads=state.get("payloads"), movies=movies, series=series,
+            payloads=payloads, movies=movies, series=series,
             hourly_at=stamp, kind="hourly",
             calls=calls, duration=round(duration, 2), error=None, failures=0,
             next_at=None, dirty="library",
@@ -613,7 +703,7 @@ def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
             view=view,
             **marks
         )
-        start_warm(cfg, store)
+        snapshots.capture(cfg, store, stamp, movies=movies, series=series)
         log.info("Hourly job finished in %.1fs with %d calls", duration, calls)
         return {"ok": True, "calls": calls, "duration": duration, "kind": "hourly", "unchanged": False}
     except ServiceError as exc:
@@ -629,7 +719,7 @@ def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
         raise LibraryError(exc.service, str(exc)) from None
     finally:
         with _LOCK:
-            _RUNNING = False
+            _RUNNING_STORES.discard(run_key)
 
 
 def mark_dirty(store, reason: str) -> None:
@@ -638,25 +728,33 @@ def mark_dirty(store, reason: str) -> None:
 
 def targeted(cfg: Config, store, source: str) -> Dict[str, Any]:
     """Small sync after a webhook: one list, or one history page."""
-    global _RUNNING
     if source_of(cfg) != "live":
         return {"ok": True, "calls": 0, "kind": "fixture"}
+    run_key = _warm_key(store)
+    busy = False
     with _LOCK:
-        if _RUNNING:
-            store.save_library_state(dirty=source)
-            return {"ok": False, "calls": 0, "kind": "busy"}
-        _RUNNING = True
+        if run_key in _RUNNING_STORES:
+            busy = True
+        else:
+            _RUNNING_STORES.add(run_key)
+    if busy:
+        store.save_library_state(dirty=source)
+        return {"ok": False, "calls": 0, "kind": "busy"}
     started = time.time()
     servarr.begin_count()
     try:
         state = store.library_state() or {}
         movies = list(state.get("movies") or [])
         series = list(state.get("series") or [])
+        new_movies = None
+        new_series = None
         if source == "radarr":
-            movies = Radarr(cfg.radarr_url, cfg.radarr_api_key).movies()
-            _reuse_collections(movies, state.get("movies") or [])
+            new_movies = Radarr(cfg.radarr_url, cfg.radarr_api_key).movies()
+            _reuse_collections(new_movies, state.get("movies") or [])
+            movies = new_movies
         elif source == "sonarr":
-            series = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key).series()
+            new_series = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key).series()
+            series = new_series
         else:
             known = store.history_ids()
             page = Tautulli(cfg.tautulli_url, cfg.tautulli_api_key).history(known or None, max_pages=1)
@@ -666,7 +764,8 @@ def targeted(cfg: Config, store, source: str) -> Dict[str, Any]:
         calls = servarr.call_count()
         duration = time.time() - started
         store.save_library_state(
-            movies=movies or state.get("movies"), series=series or state.get("series"),
+            movies=new_movies if new_movies is not None else state.get("movies"),
+            series=new_series if new_series is not None else state.get("series"),
             dirty="library", kind="webhook", calls=calls, duration=round(duration, 2),
             **marks
         )
@@ -679,18 +778,18 @@ def targeted(cfg: Config, store, source: str) -> Dict[str, Any]:
         raise LibraryError(exc.service, str(exc)) from None
     finally:
         with _LOCK:
-            _RUNNING = False
+            _RUNNING_STORES.discard(run_key)
 
 
 def sync(cfg: Config, store, full: Optional[bool] = None, force: bool = False) -> Dict[str, Any]:
     """Fetch services sequentially and store the library. Returns call count and duration."""
-    global _RUNNING
     if source_of(cfg) != "live":
         return {"ok": True, "calls": 0, "duration": 0, "kind": "fixture"}
+    run_key = _warm_key(store)
     with _LOCK:
-        if _RUNNING:
+        if run_key in _RUNNING_STORES:
             return {"ok": False, "calls": 0, "duration": 0, "kind": "busy"}
-        _RUNNING = True
+        _RUNNING_STORES.add(run_key)
     started = time.time()
     servarr.begin_count()
     state = store.library_state() or {}
@@ -718,7 +817,7 @@ def sync(cfg: Config, store, full: Optional[bool] = None, force: bool = False) -
             from . import replace
             replace.clear_stale_failures(store)
         snapshots.migrate_history(store)
-        start_warm(cfg, store)
+        start_warm(cfg, store, migrate=False)
         log.info("Library %s sync finished in %.1fs with %d calls", kind, duration, calls)
         return {"ok": True, "calls": calls, "duration": duration, "kind": kind}
     except ServiceError as exc:
@@ -735,7 +834,7 @@ def sync(cfg: Config, store, full: Optional[bool] = None, force: bool = False) -
         raise LibraryError(exc.service, str(exc)) from None
     finally:
         with _LOCK:
-            _RUNNING = False
+            _RUNNING_STORES.discard(run_key)
 
 
 def _sync(cfg: Config, store, full: bool) -> Tuple[Dict[str, Any], List[Dict], List[Dict]]:
@@ -799,13 +898,16 @@ def _summarise_episodes(episodes: List[Dict], fingerprint, now: int, series_runt
             continue
         slot = seasons.setdefault(str(number), {"first": None, "last": None, "unaired": 0, "more_due": False})
         stamp = episode.get("airDateUtc") or episode.get("airDate")
-        ts = model.parse_ts(stamp) if stamp else None
-        if ts and ts <= now:
+        try:
+            ts = model.parse_ts(stamp) if stamp else None
+        except ValueError:
+            ts = None
+        if ts is not None and ts <= now:
             if slot["first"] is None or ts < slot["first"]:
                 slot["first"] = ts
             if slot["last"] is None or ts > slot["last"]:
                 slot["last"] = ts
-        else:
+        elif ts is not None and ts > now:
             slot["unaired"] += 1
             slot["more_due"] = True
     paths = []
@@ -1139,6 +1241,9 @@ def _link_kind(managers, plex_rows, kind, mappings, media_by_key, bucket, fields
 
 
 def _manager_plex_hit(manager, plex_rows, by_guid, by_path, mappings, kind, fields, taken):
+    paths = match.movie_paths([manager]) if kind == "movie" else match.show_paths([manager])
+    rewritten_paths = {match.rewrite_path(path, mappings) for path in paths if path}
+    rewritten_dirs = {os.path.dirname(p) for p in rewritten_paths if p}
     for guid_kind, field in fields.items():
         value = manager.get(field)
         if value in (None, "", 0, "0"):
@@ -1152,15 +1257,19 @@ def _manager_plex_hit(manager, plex_rows, by_guid, by_path, mappings, kind, fiel
         if len(choices) == 1:
             return choices[0]
         if len(choices) > 1:
+            for choice in choices:
+                c_paths = {match.rewrite_path(p, mappings) for p in _row_paths(choice) if p}
+                if (c_paths & rewritten_paths) or ({os.path.dirname(p) for p in c_paths} & rewritten_dirs):
+                    return choice
             return choices[0]
-    paths = match.movie_paths([manager]) if kind == "movie" else match.show_paths([manager])
     for path in paths:
         rewritten = match.rewrite_path(path, mappings)
         row = by_path.get(rewritten) or by_path.get(os.path.dirname(rewritten))
         if row is not None and row["rating_key"] not in taken:
             return row
-    title_hit, ambiguous = match.match_title_year(manager.get("title") or "", manager.get("year"), plex_rows)
-    if title_hit is not None and not ambiguous and title_hit["rating_key"] not in taken:
+    available = [r for r in plex_rows if r["rating_key"] not in taken]
+    title_hit, ambiguous = match.match_title_year(manager.get("title") or "", manager.get("year"), available)
+    if title_hit is not None and not ambiguous:
         return title_hit
     return None
 
@@ -1199,9 +1308,6 @@ def _fill_collections(radarr: Radarr, movies: List[Dict]) -> None:
             tmdb = item.get("tmdbId") if isinstance(item, dict) else item
             if tmdb not in (None, "", 0, "0"):
                 by_tmdb[str(tmdb)] = title
-        tmdb = collection.get("tmdbId")
-        if tmdb not in (None, "", 0, "0") and str(tmdb) not in by_tmdb:
-            by_tmdb[str(tmdb)] = title
     for movie in movies:
         title = by_tmdb.get(str(movie.get("tmdbId") or ""))
         if title:
@@ -1347,16 +1453,19 @@ def _incomplete_files(cfg, torrent_rows=None, movie_roots=None, tv_roots=None) -
     scan = os.path.expanduser(cfg.scan_path or "")
     for root in (list(space.download_roots(scan)) + list(movie_roots or [])
                  + list(tv_roots or []) + ([scan] if scan else [])):
-        if root and os.path.isdir(root) and root not in roots:
-            roots.append(root)
-    movie_roots = [match.norm_path(path) for path in (movie_roots or []) if path]
+        if root and os.path.isdir(root):
+            real_root = os.path.realpath(root)
+            if real_root not in roots:
+                roots.append(real_root)
+    roots = _prune_nested_paths(roots)
+    movie_roots = [os.path.realpath(path) for path in (movie_roots or []) if path]
     active = _claimed_download_paths(torrent_rows)
     found = []
     seen = set()
     suffixes = (".part", ".cyberducksegment")
 
     def add_partial(full, name, size):
-        in_movies = any(full == base or full.startswith(base + os.sep) for base in movie_roots)
+        in_movies = any(full == base or full.startswith((base if base == os.sep else base + os.sep)) for base in movie_roots)
         # A finished torrent can still name an old .part in the Movies folder.
         if full in seen or (_path_claimed(full, active) and not in_movies):
             return
@@ -1371,11 +1480,20 @@ def _incomplete_files(cfg, torrent_rows=None, movie_roots=None, tv_roots=None) -
         })
 
     for root in roots:
+        try:
+            root_dev = os.lstat(root).st_dev
+        except OSError:
+            continue
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             keep = []
             for name in dirnames:
                 full_dir = os.path.join(dirpath, name)
                 if name.startswith(".") or os.path.islink(full_dir):
+                    continue
+                try:
+                    if os.lstat(full_dir).st_dev != root_dev:
+                        continue
+                except OSError:
                     continue
                 if name.lower().endswith(".cyberducksegment"):
                     size = 0
@@ -1577,7 +1695,11 @@ def _plex_watch_payload(plex_items) -> Dict[str, Any]:
             aliases.setdefault(key, set()).update(keys)
     for copies in title_groups.values():
         for index, (key, year) in enumerate(copies):
+            if year in (None, "", 0, "0"):
+                continue
             for other, other_year in copies[index + 1:]:
+                if other_year in (None, "", 0, "0"):
+                    continue
                 if not _years_close(year, other_year):
                     continue
                 aliases.setdefault(key, set()).update((key, other))
@@ -1686,23 +1808,46 @@ def _file_token(prefix: str, path: str) -> str:
     return "%s-%s" % (prefix, digest)
 
 
+def _index_radarr_movies(movies):
+    by_id = {}
+    by_folder_title = {}
+    for movie in movies or []:
+        for token in _movie_identity(movie):
+            by_id.setdefault(token, []).append(movie)
+        folder = match.norm_path(movie.get("path") or "")
+        title = match.norm_title(movie.get("title") or "")
+        if folder and title:
+            by_folder_title.setdefault((folder, title), []).append(movie)
+    return by_id, by_folder_title
+
+
+def _lookup_radarr_matches(by_id, by_folder_title, item, mappings) -> List[Dict]:
+    hits = []
+    seen_ids = set()
+    for token in _plex_identity(item, mappings):
+        for movie in by_id.get(token, ()):
+            mid = id(movie)
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                hits.append(movie)
+    title = match.norm_title(item.get("title") or "")
+    if title:
+        for path in item.get("files") or []:
+            if not path:
+                continue
+            folder = match.norm_path(os.path.dirname(match.rewrite_path(path, mappings)))
+            for movie in by_folder_title.get((folder, title), ()):
+                mid = id(movie)
+                if mid not in seen_ids:
+                    seen_ids.add(mid)
+                    hits.append(movie)
+    return hits
+
+
 def _radarr_matches(movies, item, mappings) -> List[Dict]:
     """Radarr movies that are the same film as this Plex item."""
-    plex_ids = _plex_identity(item, mappings)
-    title = match.norm_title(item.get("title") or "")
-    folders = {
-        match.norm_path(os.path.dirname(match.rewrite_path(path, mappings)))
-        for path in item.get("files") or [] if path
-    }
-    hits = []
-    for movie in movies or []:
-        if _movie_identity(movie) & plex_ids:
-            hits.append(movie)
-            continue
-        folder = match.norm_path(movie.get("path") or "")
-        if title and folder and folder in folders and title == match.norm_title(movie.get("title") or ""):
-            hits.append(movie)
-    return hits
+    by_id, by_folder_title = _index_radarr_movies(movies)
+    return _lookup_radarr_matches(by_id, by_folder_title, item, mappings)
 
 
 def _untracked_movies(movies, plex_items, plex_for_movie, plex_sections, mappings=None) -> List[Dict]:
@@ -1712,6 +1857,7 @@ def _untracked_movies(movies, plex_items, plex_for_movie, plex_sections, mapping
         key = str(plex.get("rating_key") or "")
         if key:
             linked[key] = movie
+    by_id, by_folder_title = _index_radarr_movies(movies)
     movie_sections = {
         str(section.get("id"))
         for section in (plex_sections or [])
@@ -1726,7 +1872,7 @@ def _untracked_movies(movies, plex_items, plex_for_movie, plex_sections, mapping
             continue
         # A Radarr match hides the Plex row only when Radarr already has a file.
         # A match with no file, or a different copy, still leaves this file to chart.
-        candidates = [linked[key]] if key in linked else _radarr_matches(movies, item, mappings)
+        candidates = [linked[key]] if key in linked else _lookup_radarr_matches(by_id, by_folder_title, item, mappings)
         if any(_movie_file_ok(movie) for movie in candidates):
             continue
         section = str(item.get("library_section_id") or "")
@@ -1755,7 +1901,20 @@ def _untracked_movies(movies, plex_items, plex_for_movie, plex_sections, mapping
 
 
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg")
-EXTRA_WORDS = ("sample", "trailer", "/extras/", "/featurettes/", "/behind the scenes/")
+EXTRA_WORDS = ("/extras/", "/featurettes/", "/behind the scenes/")
+_EXTRA_DIRS = frozenset({"extras", "featurettes", "behind the scenes", "sample", "samples", "trailer", "trailers"})
+_EXTRA_STEM_RE = re.compile(r"(?:^|[\s._\-\[\(])(sample|trailer)$", re.I)
+
+
+def _is_extra_path(path: str) -> bool:
+    lower = path.lower().replace("\\", "/")
+    if any(word in lower for word in EXTRA_WORDS):
+        return True
+    parts = [part for part in lower.split("/") if part]
+    if any(part in _EXTRA_DIRS for part in parts[:-1]):
+        return True
+    stem = os.path.splitext(parts[-1])[0] if parts else ""
+    return bool(_EXTRA_STEM_RE.search(stem))
 
 
 def _accounted_movie_paths(movies, plex_items, mappings) -> set:
@@ -1776,6 +1935,7 @@ def _movie_copies(movies, plex_items, mappings) -> List[Dict]:
     """Second files of a film Radarr already charts under another path."""
     copies = []
     seen = set()
+    by_id, by_folder_title = _index_radarr_movies(movies)
     for movie in movies or []:
         path = match.norm_path(((movie.get("movieFile") or {}).get("path")) or "")
         if path and _movie_file_ok(movie):
@@ -1785,7 +1945,7 @@ def _movie_copies(movies, plex_items, mappings) -> List[Dict]:
             continue
         primary = ""
         title = item.get("title") or "Film"
-        for movie in _radarr_matches(movies, item, mappings):
+        for movie in _lookup_radarr_matches(by_id, by_folder_title, item, mappings):
             path = match.norm_path(((movie.get("movieFile") or {}).get("path")) or "")
             if path and _movie_file_ok(movie):
                 primary = path
@@ -1895,10 +2055,13 @@ def disk_movie_rows(cfg, store, movies, plex_items, mappings, movie_roots) -> Di
         lower = path.lower()
         if lower.endswith(".part"):
             continue
-        if any(word in lower for word in EXTRA_WORDS) or "/sample" in lower:
+        if _is_extra_path(path):
             extras_bytes += size
             continue
         if path in accounted:
+            continue
+        parent = os.path.dirname(path)
+        if os.path.isabs(path) and parent and os.path.isdir(parent) and not os.path.isfile(path):
             continue
         name = os.path.splitext(os.path.basename(path))[0]
         loose.append({
@@ -1908,7 +2071,7 @@ def disk_movie_rows(cfg, store, movies, plex_items, mappings, movie_roots) -> Di
             "year": 0,
             "bytes": size,
             "added_at": row[2] if len(row) > 2 else None,
-            "path": os.path.dirname(path),
+            "path": parent,
             "files": [path],
             "section_id": "",
             "guids": [],
@@ -2071,6 +2234,11 @@ def _match_row(store, tautulli, row, kind, items, by_id, by_path, mappings, budg
         paths = paths or match.metadata_paths(cached_meta)
     work = dict(row)
     work["files"] = paths
+    if cached_meta and not cached_meta.get("missing"):
+        if not work.get("guids") and cached_meta.get("guids"):
+            work["guids"] = list(cached_meta.get("guids") or [])
+        if not work.get("guid") and cached_meta.get("guid"):
+            work["guid"] = cached_meta.get("guid") or ""
     guid_hit = _guid_hit(work, by_id)
     path_hit = _path_hit(work, kind, by_path, mappings)
     title_hit, ambiguous = match.match_title_year(row.get("title") or "", row.get("year"), items)
@@ -2121,7 +2289,7 @@ def _pull_history(cfg, store, tautulli, incremental_only: bool) -> Tuple[List[Di
     local_rows, local_done = _pull_local_history(cfg, store)
     if local_done:
         return local_rows, True
-    state = store.library_state() or {}
+    state = store.library_meta() or {}
     if state.get("history_complete") or incremental_only:
         known = store.history_ids()
         rows = tautulli.history(known or None, max_pages=1, length=cfg.library_history_page_size)
@@ -2156,7 +2324,7 @@ def _pull_local_history(cfg, store) -> Tuple[List[Dict], bool]:
     path = localdb.detect_tautulli(cfg.tautulli_db_path)
     if not path:
         return [], False
-    state = store.library_state() or {}
+    state = store.library_meta() or {}
     after = int(state.get("history_max_id") or 0)
     movie_watched, tv_watched = localdb.tautulli_watched_thresholds(path)
     try:
@@ -2167,7 +2335,9 @@ def _pull_local_history(cfg, store) -> Tuple[List[Dict], bool]:
     if rows:
         store.add_history(_merge_reference_history(store, rows))
     _backfill_history_guids(path, store)
-    _backfill_history_progress(path, store, movie_watched, tv_watched)
+    backfilled_highest = _backfill_history_progress(path, store, movie_watched, tv_watched)
+    if backfilled_highest and backfilled_highest > highest:
+        highest = backfilled_highest
     store.save_library_state(
         history_max_id=highest, history_complete=1, history_source="Tautulli database",
     )
@@ -2176,7 +2346,7 @@ def _pull_local_history(cfg, store) -> Tuple[List[Dict], bool]:
 
 def _backfill_history_guids(path: str, store) -> None:
     """Older cached plays were stored before guid was read. Fill it from the local DB."""
-    if store is None or not store.history_needs_guid():
+    if store is None or store.setting("history_guid_v1", False) or not store.history_needs_guid():
         return
     try:
         movie_watched, tv_watched = localdb.tautulli_watched_thresholds(path)
@@ -2186,6 +2356,7 @@ def _backfill_history_guids(path: str, store) -> None:
         return
     if rows:
         store.add_history(rows)
+    store.save_setting("history_guid_v1", True)
 
 
 def _merge_reference_history(store, rows: List[Dict]) -> List[Dict]:
@@ -2201,31 +2372,49 @@ def _merge_reference_history(store, rows: List[Dict]) -> List[Dict]:
     for row in rows:
         key = str(row.get("reference_id") or row.get("id") or "")
         old = existing.get(key)
-        if old and int(old.get("view_offset") or 0) > int(row.get("view_offset") or 0):
+        if old:
             row = dict(row)
-            row["view_offset"] = old.get("view_offset")
-            row["percent_complete"] = old.get("percent_complete")
-            row["watched_status"] = old.get("watched_status")
-            if not row.get("duration"):
+            if not row.get("duration") and old.get("duration"):
                 row["duration"] = old.get("duration")
+            old_off = int(old.get("view_offset") or 0)
+            new_off = int(row.get("view_offset") or 0)
+            if old_off > new_off:
+                row["view_offset"] = old.get("view_offset")
+                if old.get("percent_complete") not in (None, ""):
+                    row["percent_complete"] = old.get("percent_complete")
+                if old.get("watched_status") not in (None, ""):
+                    row["watched_status"] = old.get("watched_status")
+            elif row.get("percent_complete") in (None, "") and row.get("duration"):
+                try:
+                    pct = int(round(float(new_off) / float(row["duration"]) * 100.0))
+                    row["percent_complete"] = max(0, min(100, pct))
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+                if row.get("watched_status") in (None, "") and old.get("watched_status") not in (None, ""):
+                    row["watched_status"] = old.get("watched_status")
         merged.append(row)
     return merged
 
 
-def _backfill_history_progress(path: str, store, movie_watched: int = 85, tv_watched: int = 85) -> None:
-    """Rebuild cached plays when percent was stored as null or sessions were not grouped."""
+def _backfill_history_progress(path: str, store, movie_watched: int = 85, tv_watched: int = 85) -> int:
+    """Rebuild cached plays once when percent was stored as null or sessions were not grouped."""
     if store is None:
-        return
+        return 0
+    if store.setting("history_progress_v1", False):
+        return 0
     if not store.history_needs_progress():
-        return
+        store.save_setting("history_progress_v1", True)
+        return 0
     try:
         rows, highest = localdb.read_tautulli_history(path, 0, movie_watched, tv_watched)
     except localdb.LocalDbError as exc:
         log.warning("Tautulli database unavailable for progress backfill: %s", exc)
-        return
+        return 0
     if rows:
         store.replace_history(rows)
         store.save_library_state(history_max_id=highest)
+    store.save_setting("history_progress_v1", True)
+    return int(highest or 0)
 
 
 def _in_history_window(cfg, now: Optional[int] = None) -> bool:
@@ -2245,6 +2434,17 @@ def _clock_minutes(value: str) -> int:
     return int(hour) * 60 + int(minute)
 
 
+def _safe_avatar_path(data_dir: str, user_id: Any) -> Optional[str]:
+    text = str(user_id or "")
+    if not text or len(text) > 64 or not all(ch.isalnum() or ch in "-_" for ch in text):
+        return None
+    folder = os.path.realpath(os.path.join(os.path.expanduser(data_dir), "avatars"))
+    dest = os.path.realpath(os.path.join(folder, "%s.img" % text))
+    if not dest.startswith(folder + os.sep):
+        return None
+    return dest
+
+
 def _cache_avatars(cfg, tautulli, users) -> None:
     folder = os.path.join(os.path.expanduser(cfg.data_dir), "avatars")
     try:
@@ -2256,7 +2456,9 @@ def _cache_avatars(cfg, tautulli, users) -> None:
         thumb = str(row.get("thumb") or row.get("user_thumb") or "")
         if ident in (None, "") or not thumb:
             continue
-        dest = os.path.join(folder, "%s.img" % ident)
+        dest = _safe_avatar_path(cfg.data_dir, ident)
+        if not dest:
+            continue
         if os.path.isfile(dest) and os.path.getsize(dest) > 0:
             continue
         try:
@@ -2266,15 +2468,25 @@ def _cache_avatars(cfg, tautulli, users) -> None:
         if not body:
             continue
         try:
-            with open(dest, "wb") as fh:
-                fh.write(body)
+            import tempfile
+            fd, tmp = tempfile.mkstemp(prefix=".avatar-", dir=folder)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(body)
+                os.replace(tmp, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except OSError:
             continue
 
 
 def avatar_bytes(cfg, user_id: str):
-    path = os.path.join(os.path.expanduser(cfg.data_dir), "avatars", "%s.img" % user_id)
-    if not os.path.isfile(path):
+    path = _safe_avatar_path(cfg.data_dir, user_id)
+    if not path or not os.path.isfile(path):
         return None
     try:
         with open(path, "rb") as fh:
@@ -2346,7 +2558,8 @@ def load_item_history(cfg, store, rating_key: str, show: bool = False) -> List[D
     rows = _plays_for_key(store.history_rows() if store is not None else [], rating_key, show,
                           keys, title, year)
     if rows:
-        store.save_item_history(str(rating_key), rows)
+        if store is not None:
+            store.save_item_history(str(rating_key), rows)
         return rows
     path = localdb.detect_tautulli(cfg.tautulli_db_path)
     if path:
@@ -2354,7 +2567,8 @@ def load_item_history(cfg, store, rating_key: str, show: bool = False) -> List[D
             movie_watched, tv_watched = localdb.tautulli_watched_thresholds(path)
             local_rows, _highest = localdb.read_tautulli_history(path, 0, movie_watched, tv_watched)
             rows = _plays_for_key(local_rows, rating_key, show, keys, title, year)
-            store.save_item_history(str(rating_key), rows)
+            if store is not None:
+                store.save_item_history(str(rating_key), rows)
             return rows
         except localdb.LocalDbError as exc:
             log.warning("Tautulli database unavailable for item history: %s", exc)
@@ -2480,19 +2694,57 @@ def _torrent_flags(cfg: Config, movies: List[Dict], series: List[Dict],
     if store is not None:
         from . import alerts
         alerts.note_transmission(store, None)
+    torrent_exact, torrent_ancestors = _index_torrent_paths(rows)
     flags = []
     for movie in movies:
-        if _paths_hit(_movie_paths(movie), rows):
+        if _paths_hit_indexed(_movie_paths(movie), torrent_exact, torrent_ancestors):
             flags.append("movie-%s" % movie["id"])
     for show in series:
         folder = match.norm_path(show.get("path") or "")
-        if not folder or not _paths_hit([folder], rows):
+        if not folder or not _paths_hit_indexed([folder], torrent_exact, torrent_ancestors):
             continue
         for season in show.get("seasons") or []:
             number = int(season.get("seasonNumber") or 0)
             if number:
                 flags.append("season-%s-%s" % (show["id"], number))
     return flags, rows
+
+
+def _index_torrent_paths(torrents: List[Dict]) -> Tuple[set, set]:
+    exact = set()
+    ancestors = set()
+    for torrent in torrents or []:
+        for raw in torrent.get("paths") or []:
+            norm = match.norm_path(raw)
+            if not norm:
+                continue
+            exact.add(norm)
+            parent = os.path.dirname(norm)
+            while parent and parent != os.sep and parent not in ancestors:
+                ancestors.add(parent)
+                nxt = os.path.dirname(parent)
+                if nxt == parent:
+                    break
+                parent = nxt
+    return exact, ancestors
+
+
+def _paths_hit_indexed(paths: List[str], exact: set, ancestors: set) -> bool:
+    for raw in paths:
+        norm = match.norm_path(raw)
+        if not norm:
+            continue
+        if norm in exact or norm in ancestors:
+            return True
+        parent = os.path.dirname(norm)
+        while parent and parent != os.sep:
+            if parent in exact:
+                return True
+            nxt = os.path.dirname(parent)
+            if nxt == parent:
+                break
+            parent = nxt
+    return False
 
 
 def _movie_paths(movie: Dict) -> List[str]:
@@ -2507,14 +2759,8 @@ def _movie_paths(movie: Dict) -> List[str]:
 
 
 def _paths_hit(paths: List[str], torrents: List[Dict]) -> bool:
-    wanted = [match.norm_path(p) for p in paths if p]
-    for torrent in torrents:
-        owned = torrent.get("paths") or []
-        for path in wanted:
-            for other in owned:
-                if path == other or path.startswith(other + os.sep) or other.startswith(path + os.sep):
-                    return True
-    return False
+    exact, ancestors = _index_torrent_paths(torrents)
+    return _paths_hit_indexed(paths, exact, ancestors)
 
 
 POSTER_MISS_SECONDS = 86400
@@ -2522,25 +2768,52 @@ POSTER_MAX_BYTES = 8 * 1024 * 1024
 _POSTER_FETCH = threading.BoundedSemaphore(3)
 
 
+def _atomic_write_bytes(dest: str, data: bytes) -> None:
+    import tempfile
+    folder = os.path.dirname(dest)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def poster_bytes(cfg: Config, store, entry_id: str) -> Optional[Tuple[bytes, str]]:
     """Return a poster, trying Plex, then the manager cover, then a remote URL."""
-    folder = os.path.join(cfg.data_dir, "posters")
+    folder = os.path.join(os.path.expanduser(cfg.data_dir), "posters")
     os.makedirs(folder, exist_ok=True)
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in entry_id)
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(entry_id or ""))
+    if not safe:
+        return None
+    if len(safe) > 120:
+        safe = safe[:64] + "-" + hashlib.sha1(str(entry_id).encode("utf-8")).hexdigest()[:16]
     body_path = os.path.join(folder, safe + ".img")
     type_path = os.path.join(folder, safe + ".type")
     miss_path = os.path.join(folder, safe + ".miss")
     if os.path.isfile(body_path):
-        with open(body_path, "rb") as fh:
-            body = fh.read()
+        try:
+            with open(body_path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            return None
         content_type = "image/jpeg"
         if os.path.isfile(type_path):
-            with open(type_path, encoding="utf-8") as fh:
-                content_type = fh.read().strip() or content_type
+            try:
+                with open(type_path, encoding="utf-8") as fh:
+                    content_type = fh.read().strip() or content_type
+            except OSError:
+                pass
         return body, content_type
     if os.path.isfile(miss_path):
         try:
-            missed_at = int(open(miss_path, encoding="utf-8").read().strip() or "0")
+            with open(miss_path, encoding="utf-8") as fh:
+                missed_at = int(fh.read().strip() or "0")
         except (OSError, ValueError):
             missed_at = 0
         if time.time() - missed_at < POSTER_MISS_SECONDS:
@@ -2567,15 +2840,22 @@ def _fetch_poster(cfg, index, entry_id, body_path, type_path, miss_path):
         kind = _image_type(body, content_type)
         if not kind or len(body) > POSTER_MAX_BYTES:
             continue
-        with open(body_path, "wb") as fh:
-            fh.write(body)
-        with open(type_path, "w", encoding="utf-8") as fh:
-            fh.write(kind)
-        if os.path.isfile(miss_path):
+        try:
+            _atomic_write_bytes(body_path, body)
+            _atomic_write_bytes(type_path, kind.encode("utf-8"))
+        except OSError:
+            return None
+        try:
             os.remove(miss_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
         return body, kind
-    with open(miss_path, "w", encoding="utf-8") as fh:
-        fh.write(str(int(time.time())))
+    try:
+        _atomic_write_bytes(miss_path, str(int(time.time())).encode("utf-8"))
+    except OSError:
+        pass
     return None
 
 
@@ -2696,15 +2976,56 @@ def _fetch_cover_url(cfg: Config, manager: str, url: str) -> Tuple[bytes, str]:
     raise ValueError("poster url is not usable")
 
 
+def _is_public_host(hostname: str) -> bool:
+    import ipaddress
+    import socket
+    import urllib.request
+    host = str(hostname or "").strip().lower().strip("[]")
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+        return not (
+            addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_reserved or addr.is_multicast or addr.is_unspecified
+        )
+    except ValueError:
+        pass
+    if urllib.request.urlopen is not servarr._ORIG_URLOPEN:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
+            return False
+    return True
+
+
 def _fetch_remote(url: str) -> Tuple[bytes, str]:
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError("remote poster must be http or https")
-    return servarr.request_bytes("Poster", url, timeout=20)
+    if not _is_public_host(parts.hostname or ""):
+        raise ValueError("remote poster host is not allowed")
+    return servarr.request_bytes(
+        "Poster", url, timeout=20,
+        max_bytes=POSTER_MAX_BYTES + 1,
+        allow_redirects=False,
+    )
 
 
 def keeps_path(cfg: Config) -> str:
-    return os.path.join(cfg.data_dir, "keeps.json")
+    return os.path.join(os.path.expanduser(cfg.data_dir), "keeps.json")
 
 
 def _keeps_store(cfg: Config, store=None):
@@ -2759,34 +3080,50 @@ def load_keeps(cfg: Config, store=None) -> Optional[List[str]]:
     return [row["id"] for row in records]
 
 
+_FILE_WRITE_LOCK = threading.Lock()
+
+
+def _atomic_write_json(path: str, data: Any) -> None:
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _write_keeps_json(cfg: Config, rows: List[Dict]) -> None:
-    os.makedirs(cfg.data_dir, exist_ok=True)
     path = keeps_path(cfg)
-    tmp = path + ".tmp"
     payload = [{
         "id": row["id"],
         "kept_at": row.get("kept_at"),
         "kept_by": row.get("kept_by"),
     } for row in sorted(rows, key=lambda row: row["id"])]
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh)
-    os.replace(tmp, path)
+    _atomic_write_json(path, payload)
 
 
 def save_keeps(cfg: Config, ids: List[str], store=None) -> None:
     """Replace the keep list. Existing kept_at and kept_by stay on ids that remain."""
-    store = _keeps_store(cfg, store)
-    previous = {row["id"]: row for row in load_keep_records(cfg, store)}
-    rows = []
-    for item_id in sorted(set(ids)):
-        old = previous.get(item_id)
-        if old:
-            rows.append(old)
-        else:
-            rows.append({"id": item_id, "kept_at": int(time.time()), "kept_by": None})
-    store.replace_keeps(rows)
-    store.save_setting("keeps_migrated", True)
-    _write_keeps_json(cfg, rows)
+    with _FILE_WRITE_LOCK:
+        store = _keeps_store(cfg, store)
+        previous = {row["id"]: row for row in load_keep_records(cfg, store)}
+        rows = []
+        for item_id in sorted(set(ids)):
+            old = previous.get(item_id)
+            if old:
+                rows.append(old)
+            else:
+                rows.append({"id": item_id, "kept_at": int(time.time()), "kept_by": None})
+        store.replace_keeps(rows)
+        store.save_setting("keeps_migrated", True)
+        _write_keeps_json(cfg, rows)
 
 
 def _persist_keeps(cfg: Config, store, rows: List[Dict]) -> None:
@@ -2796,25 +3133,27 @@ def _persist_keeps(cfg: Config, store, rows: List[Dict]) -> None:
 
 
 def set_keep(cfg: Config, item_id: str, kept: bool, kept_by: Optional[str] = None, store=None) -> List[str]:
-    store = _keeps_store(cfg, store)
-    records = {row["id"]: row for row in load_keep_records(cfg, store)}
-    if kept:
-        if item_id not in records:
-            name = (kept_by or "").strip() or None
-            records[item_id] = {"id": item_id, "kept_at": int(time.time()), "kept_by": name}
-    else:
-        records.pop(item_id, None)
-    rows = list(records.values())
-    _persist_keeps(cfg, store, rows)
-    return [row["id"] for row in rows]
+    with _FILE_WRITE_LOCK:
+        store = _keeps_store(cfg, store)
+        records = {row["id"]: row for row in load_keep_records(cfg, store)}
+        if kept:
+            if item_id not in records:
+                name = (kept_by or "").strip() or None
+                records[item_id] = {"id": item_id, "kept_at": int(time.time()), "kept_by": name}
+        else:
+            records.pop(item_id, None)
+        rows = list(records.values())
+        _persist_keeps(cfg, store, rows)
+        return [row["id"] for row in rows]
 
 
 def unkeep_many(cfg: Config, ids: List[str], store=None) -> List[str]:
-    store = _keeps_store(cfg, store)
-    drop = set(ids)
-    rows = [row for row in load_keep_records(cfg, store) if row["id"] not in drop]
-    _persist_keeps(cfg, store, rows)
-    return [row["id"] for row in rows]
+    with _FILE_WRITE_LOCK:
+        store = _keeps_store(cfg, store)
+        drop = set(ids)
+        rows = [row for row in load_keep_records(cfg, store) if row["id"] not in drop]
+        _persist_keeps(cfg, store, rows)
+        return [row["id"] for row in rows]
 
 
 def _season_overrides(cfg: Config) -> Dict[str, int]:
@@ -2844,22 +3183,23 @@ def _season_overrides(cfg: Config) -> Dict[str, int]:
     return found
 
 
-def save_season_override(cfg: Config, show_id: str, season: int) -> None:
-    os.makedirs(cfg.data_dir, exist_ok=True)
-    path = os.path.join(cfg.data_dir, "season_overrides.json")
-    current = {}
-    if os.path.isfile(path):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                current = json.load(handle) or {}
-        except (OSError, ValueError):
-            current = {}
-    current[str(show_id)] = int(season)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(current, handle)
-    os.replace(tmp, path)
+def save_season_override(cfg: Config, show_id: str, season: int, store=None) -> None:
+    with _FILE_WRITE_LOCK:
+        path = os.path.join(cfg.data_dir, "season_overrides.json")
+        current = {}
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                    if isinstance(loaded, dict):
+                        current = loaded
+            except (OSError, ValueError):
+                current = {}
+        current[str(show_id)] = int(season)
+        _atomic_write_json(path, current)
     invalidate()
+    if store is not None:
+        start_warm(cfg, store, force=True)
 
 
 def remember_plex_server_id(cfg: Config, tautulli=None) -> str:
@@ -2920,16 +3260,18 @@ def _plex_id_from_tautulli_files(cfg: Config) -> str:
     return ""
 
 
+_GUARD_LOCK = threading.Lock()
 _GUARD_CACHE = {"key": None, "guard": None}  # type: Dict[str, Any]
 _CLEAN_CACHE = {"key": None, "report": None}  # type: Dict[str, Any]
 
 
 def reset_leftover_cache() -> None:
     """Drop the in-memory leftover filter. Tests use this between cases."""
-    _GUARD_CACHE["key"] = None
-    _GUARD_CACHE["guard"] = None
-    _CLEAN_CACHE["key"] = None
-    _CLEAN_CACHE["report"] = None
+    with _GUARD_LOCK:
+        _GUARD_CACHE["key"] = None
+        _GUARD_CACHE["guard"] = None
+        _CLEAN_CACHE["key"] = None
+        _CLEAN_CACHE["report"] = None
 
 
 def _filter_stamp(cfg: Optional[Config], store) -> Tuple:
@@ -2959,6 +3301,17 @@ def _filter_stamp(cfg: Optional[Config], store) -> Tuple:
     )
 
 
+def _prune_nested_paths(paths: List[str]) -> List[str]:
+    """Keep unique shortest ancestor paths so overlapping roots aren't walked repeatedly."""
+    unique = sorted({p for p in paths if p}, key=lambda p: (len(p), p))
+    pruned: List[str] = []
+    for path in unique:
+        if any(path == parent or path.startswith((parent if parent == os.sep else parent + os.sep)) for parent in pruned):
+            continue
+        pruned.append(path)
+    return pruned
+
+
 def library_guard(cfg: Optional[Config], store, walk: bool = True) -> Dict[str, Any]:
     """Paths, titles and inodes that leftovers must not list.
 
@@ -2967,9 +3320,10 @@ def library_guard(cfg: Optional[Config], store, walk: bool = True) -> Dict[str, 
     Page requests pass walk=False and use the last saved guard, or paths only.
     """
     stamp = _filter_stamp(cfg, store)
-    cached = _GUARD_CACHE.get("guard")
-    if cached is not None and _GUARD_CACHE.get("key") == stamp:
-        return cached
+    with _GUARD_LOCK:
+        cached = _GUARD_CACHE.get("guard")
+        if cached is not None and _GUARD_CACHE.get("key") == stamp:
+            return cached
     if not walk:
         if cached is not None:
             return cached
@@ -2992,8 +3346,9 @@ def library_guard(cfg: Optional[Config], store, walk: bool = True) -> Dict[str, 
     plex_paths, plex_files = _plex_library_paths(cfg)
     paths.extend(plex_paths)
     paths.extend(plex_files)
+    pruned = _prune_nested_paths(paths)
     inodes = set()
-    for root in paths if walk else []:
+    for root in pruned:
         if not root:
             continue
         if os.path.isfile(root):
@@ -3005,7 +3360,7 @@ def library_guard(cfg: Optional[Config], store, walk: bool = True) -> Dict[str, 
             continue
         if not os.path.isdir(root):
             continue
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
             for name in filenames:
                 try:
                     info = os.stat(os.path.join(dirpath, name), follow_symlinks=False)
@@ -3020,8 +3375,9 @@ def library_guard(cfg: Optional[Config], store, walk: bool = True) -> Dict[str, 
             seen.add(path)
             unique.append(path)
     guard = {"paths": unique, "titles": titles, "inodes": inodes}
-    _GUARD_CACHE["key"] = stamp
-    _GUARD_CACHE["guard"] = guard
+    with _GUARD_LOCK:
+        _GUARD_CACHE["key"] = stamp
+        _GUARD_CACHE["guard"] = guard
     return guard
 
 
@@ -3064,9 +3420,16 @@ def _paths_only_guard(cfg: Optional[Config], store) -> Dict[str, Any]:
             paths.append(match.norm_path(show.get("path")))
         if show.get("title"):
             titles.add(match.norm_title(show.get("title")))
-    plex_paths, plex_files = _plex_library_paths(cfg)
-    paths.extend(plex_paths)
-    paths.extend(plex_files)
+    payloads = (state or {}).get("payloads") or {}
+    space_view = payloads.get("space.json") or {}
+    for kind in ("movies", "tv"):
+        for root in (space_view.get("roots") or {}).get(kind) or []:
+            if root:
+                paths.append(match.norm_path(str(root)))
+    for row in payloads.get("plex_catalog.json") or []:
+        for file_path in row.get("files") or []:
+            if file_path:
+                paths.append(match.norm_path(str(file_path)))
     seen = set()
     unique = []
     for path in paths:
@@ -3085,8 +3448,11 @@ def clean_leftover_report(report: Optional[Dict], cfg: Config, store, walk: bool
     if not report:
         return report
     stamp = _filter_stamp(cfg, store)
-    if store is not None and _CLEAN_CACHE.get("key") == stamp and _CLEAN_CACHE.get("report") is not None:
-        return _CLEAN_CACHE["report"]
+    cache_key = (stamp, bool(walk))
+    if store is not None:
+        with _GUARD_LOCK:
+            if _CLEAN_CACHE.get("key") in (cache_key, (stamp, True)) and _CLEAN_CACHE.get("report") is not None:
+                return _CLEAN_CACHE["report"]
     leftovers = dict(report.get("leftovers") or {})
     items = list(leftovers.get("items") or [])
     root = str(report.get("root") or "")
@@ -3100,9 +3466,11 @@ def clean_leftover_report(report: Optional[Dict], cfg: Config, store, walk: bool
     leftovers["items"] = transmission.without_library(items, guard, root=root)
     cleaned = dict(report)
     cleaned["leftovers"] = leftovers
-    if store is not None:
-        _CLEAN_CACHE["key"] = stamp
-        _CLEAN_CACHE["report"] = cleaned
+    has_inodes = bool(guard.get("inodes"))
+    if store is not None and (walk or has_inodes):
+        with _GUARD_LOCK:
+            _CLEAN_CACHE["key"] = (stamp, bool(walk or has_inodes))
+            _CLEAN_CACHE["report"] = cleaned
     return cleaned
 
 

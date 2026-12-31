@@ -114,7 +114,7 @@
     {{ state_panel('empty', 'Nothing to rank', 'Everything on disk is new, current or kept.', glyph='check') }}
   {% else %}
     <ol class="top" data-top>
-      {% for e in ranked %}
+      {% for e in ranked[:20] %}
       <li data-id="{{ e.id }}"{% if e.kept or loop.index > 5 %} hidden{% endif %}{% if e.kept %} data-kept{% endif %}>
         <a class="top-row" href="{{ url_for('preview.reclaim', open=e.id) }}" data-tip="{{ index_sentence(e) }}">
           <span class="art">{{ poster('movie' if e.kind == 'movie' else 'show', e.poster_url) }}</span>

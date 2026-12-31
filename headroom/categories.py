@@ -7,7 +7,8 @@ Downloads stay separate from Other. Junk is the reclaimable remainder.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+import stat
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 KEYS = ("movies", "tv", "music", "other", "downloads", "junk")
 LABELS = {
@@ -30,20 +31,20 @@ def from_quota(quota: Optional[Dict[str, Any]], entries: Optional[List[Dict]] = 
     quota = quota or {}
     entries = entries or []
     if quota.get("movies_bytes") is not None:
-        movies = int(quota.get("movies_bytes") or 0)
+        movies = max(int(quota.get("movies_bytes") or 0), 0)
     else:
-        movies = sum(int(row.get("bytes") or 0) for row in entries if row.get("kind") == "movie")
+        movies = max(sum(int(row.get("bytes") or 0) for row in entries if row.get("kind") == "movie"), 0)
     if quota.get("tv_bytes") is not None:
-        tv = int(quota.get("tv_bytes") or 0)
+        tv = max(int(quota.get("tv_bytes") or 0), 0)
     else:
-        tv = sum(int(row.get("bytes") or 0) for row in entries if row.get("kind") == "show")
-    music = int(quota.get("music_bytes") or 0)
-    downloads = int(quota.get("downloads_bytes") or 0)
-    junk = int(quota.get("junk_bytes") or 0)
+        tv = max(sum(int(row.get("bytes") or 0) for row in entries if row.get("kind") == "show"), 0)
+    music = max(int(quota.get("music_bytes") or 0), 0)
+    downloads = max(int(quota.get("downloads_bytes") or 0), 0)
+    junk = max(int(quota.get("junk_bytes") or 0), 0)
     if quota.get("other_only_bytes") is not None:
-        other = int(quota.get("other_only_bytes") or 0)
+        other = max(int(quota.get("other_only_bytes") or 0), 0)
     elif quota.get("other_bytes") is not None:
-        other = max(int(quota.get("other_bytes") or 0) - music - downloads, 0)
+        other = max(int(quota.get("other_bytes") or 0) - downloads, 0)
     else:
         other = 0
     split = {
@@ -83,35 +84,54 @@ def fit_used(split: Dict[str, int], used: int, absorb_unknown: bool = True) -> D
     if accounted < used and absorb_unknown:
         out["other"] += used - accounted
     elif accounted > used and accounted:
-        # Current files can exceed an older used figure. Scale, then put the
-        # rounding remainder in Other so the point still adds up.
+        # Use exact integer floor division so the rounding remainder is always >= 0.
         scaled = empty()
         running = 0
         for key in KEYS:
-            scaled[key] = int(out[key] * used / accounted)
+            scaled[key] = (out[key] * used) // accounted
             running += scaled[key]
         scaled["other"] += used - running
         out = scaled
     return out
 
 
-def walk_events(roots: Iterable[str], kind: str) -> List[Tuple[int, str, int]]:
+def walk_events(roots: Iterable[str], kind: str,
+                seen: Optional[Set[Tuple[int, int]]] = None) -> List[Tuple[int, str, int]]:
     events = []
-    seen = set()
+    if seen is None:
+        seen = set()
     for root in roots or []:
         if not root or not os.path.isdir(root):
             continue
+        try:
+            root_dev = os.lstat(root).st_dev
+        except OSError:
+            continue
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
+            keep_dirs = []
+            for name in dirnames:
+                child = os.path.join(dirpath, name)
+                try:
+                    cinfo = os.lstat(child)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(cinfo.st_mode) or cinfo.st_dev != root_dev:
+                    continue
+                keep_dirs.append(name)
+            dirnames[:] = keep_dirs
             for name in filenames:
                 full = os.path.join(dirpath, name)
                 try:
-                    stat = os.stat(full, follow_symlinks=False)
+                    info = os.lstat(full)
                 except OSError:
                     continue
-                marker = (stat.st_dev, stat.st_ino)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                marker = (info.st_dev, info.st_ino)
                 if marker in seen:
                     continue
                 seen.add(marker)
-                events.append((int(stat.st_mtime), kind, int(stat.st_size)))
+                blocks = getattr(info, "st_blocks", 0) or 0
+                size = int(blocks) * 512 if blocks else int(info.st_size or 0)
+                events.append((int(info.st_mtime), kind, size))
     return events

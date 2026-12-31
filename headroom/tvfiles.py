@@ -10,12 +10,16 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import match
 
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg")
 EPISODE_RE = re.compile(r"[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})")
+MULTI_EP_RE = re.compile(r"[Ss]\d{1,2}[ ._-]*[Ee]\d{1,3}(?:[ ._-]*-[ ._-]*[Ee]?\d{1,3}|[ ._-]*[Ee]\d{1,3})")
+MULTI_PART_RE = re.compile(r"(?:^|[ ._-])(?:part|pt|cd|disc|disk)[ ._-]*\d+(?:$|[ ._-])", re.I)
+EXTRAS_DIRS = {"extras", "extra", "featurettes", "behind the scenes", "deleted scenes", "scenes", "shorts", "interviews", "trailers", "other"}
 SEASON_DIR_RE = re.compile(r"^(?:season|series|s)[ ._-]*0*(\d{1,2})$", re.I)
 SKIP_NAMES = (".part", ".cyberducksegment")
 
@@ -77,14 +81,43 @@ def _video(name: str) -> bool:
     return lower.endswith(VIDEO_EXT)
 
 
+def _is_season_dir(name: str) -> bool:
+    low = name.strip().lower()
+    return bool(SEASON_DIR_RE.match(low)) or low in ("specials", "special")
+
+
+def _skip_dup_candidate(row: Dict) -> bool:
+    name = row.get("name") or os.path.basename(row.get("path") or "")
+    stem = os.path.splitext(name)[0]
+    if MULTI_EP_RE.search(stem) or MULTI_PART_RE.search(stem):
+        return True
+    parts = [p.lower() for p in (row.get("path") or "").split(os.sep)]
+    if any(p in EXTRAS_DIRS for p in parts[:-1]):
+        return True
+    return False
+
+
 def walk(roots, series, plex_shows, mappings=None) -> Dict[str, Any]:
     """Return episode files, show folders, and extra copies of the same episode."""
     roots = [match.norm_path(root) for root in (roots or []) if root and os.path.isdir(root)]
+    # Remove duplicate roots while preserving order.
+    dedup_roots = []
+    for root in roots:
+        if root not in dedup_roots:
+            dedup_roots.append(root)
+    roots = dedup_roots
+    root_set = set(roots)
+
     series_by_folder = {}
+    tracked_paths = set()
     for show in series or []:
         folder = match.norm_path(show.get("path") or "")
         if folder:
             series_by_folder[folder] = show
+        for ep_file in show.get("episodeFiles") or []:
+            ep_path = match.norm_path(ep_file.get("path") or "") if isinstance(ep_file, dict) else ""
+            if ep_path:
+                tracked_paths.add(ep_path)
     plex_by_folder = {}
     for show in plex_shows or []:
         for path in show.get("files") or []:
@@ -105,37 +138,51 @@ def walk(roots, series, plex_shows, mappings=None) -> Dict[str, Any]:
         except OSError:
             continue
         for name in names:
-            folder = os.path.join(root, name)
+            folder = match.norm_path(os.path.join(root, name))
+            if not folder or folder in root_set:
+                continue
             if not os.path.isdir(folder) or os.path.islink(folder):
                 continue
-            if name.lower().endswith(".cyberducksegment"):
+            if name.lower().endswith(".cyberducksegment") or name.lower() in EXTRAS_DIRS:
                 continue
-            folders[match.norm_path(folder)] = name
+            folders[folder] = name
             for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
                 dirnames[:] = [
                     child for child in dirnames
                     if not child.startswith(".")
+                    and child.lower() not in EXTRAS_DIRS
                     and not child.lower().endswith(".cyberducksegment")
                     and not os.path.islink(os.path.join(dirpath, child))
+                    and match.norm_path(os.path.join(dirpath, child)) not in root_set
                 ]
                 for filename in filenames:
                     if not _video(filename):
                         continue
                     full = match.norm_path(os.path.join(dirpath, filename))
                     try:
-                        size = os.path.getsize(full)
+                        info = os.lstat(full)
                     except OSError:
                         continue
-                    if size <= 0 or not os.path.isfile(full):
+                    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                         continue
                     season, episode = parse_episode(full)
+                    # Derive parent_group so category subfolders (e.g. /TV/Anime/Naruto/S01E01.mkv)
+                    # don't collapse distinct shows together during duplicate detection.
+                    parent_dir = match.norm_path(os.path.dirname(full))
+                    if _is_season_dir(os.path.basename(parent_dir)):
+                        show_dir = match.norm_path(os.path.dirname(parent_dir))
+                    else:
+                        show_dir = parent_dir
                     files.append({
                         "path": full,
-                        "bytes": size,
-                        "folder": match.norm_path(folder),
+                        "bytes": int(info.st_size),
+                        "folder": folder,
+                        "show_dir": show_dir,
+                        "inode": (info.st_dev, info.st_ino),
                         "season": season,
                         "episode": episode,
                         "name": filename,
+                        "tracked": full in tracked_paths,
                     })
 
     shows = []
@@ -196,12 +243,29 @@ def _duplicates(shows: List[Dict]) -> List[Dict]:
         for row in show.get("files") or []:
             if row.get("season") is None or row.get("episode") is None:
                 continue
-            key = (int(row["season"]), int(row["episode"]))
+            if _skip_dup_candidate(row):
+                continue
+            # Group by actual show_dir when present so category subfolders never collide.
+            show_dir = row.get("show_dir") or show.get("folder") or ""
+            key = (show_dir, int(row["season"]), int(row["episode"]))
             groups.setdefault(key, []).append(row)
-        for (season, episode), rows in groups.items():
+        for (_show_dir, season, episode), rows in groups.items():
             if len(rows) < 2:
                 continue
-            ordered = sorted(rows, key=lambda row: (-int(row["bytes"]), row["path"]))
+            # Deduplicate hardlinks pointing to the exact same inode.
+            unique_rows = []
+            seen_inodes = set()
+            for row in rows:
+                ino = row.get("inode")
+                if ino is not None:
+                    if ino in seen_inodes:
+                        continue
+                    seen_inodes.add(ino)
+                unique_rows.append(row)
+            if len(unique_rows) < 2:
+                continue
+            # Prefer Sonarr-tracked file as kept copy, then largest size.
+            ordered = sorted(unique_rows, key=lambda row: (0 if row.get("tracked") else 1, -int(row["bytes"]), row["path"]))
             kept = ordered[0]
             for extra in ordered[1:]:
                 copies.append({

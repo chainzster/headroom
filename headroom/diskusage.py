@@ -50,23 +50,42 @@ def build_command() -> List[str]:
 
 def scan(path: str, excludes: Sequence[str], timeout: int, depth: int = 4,
          watch: Sequence[str] = (), junk: Sequence[Tuple[str, str]] = (),
-         top_files: int = 25, dup_min: int = 0, previous: Dict = None) -> Dict:
+         top_files: int = 25, dup_min: int = 0, previous: Dict = None,
+         on_proc=None) -> Dict:
     if not os.path.isdir(path):
         raise ScanError("Not a directory: %s" % path)
     params = {"root": path, "depth": depth, "excludes": list(excludes),
               "watch": list(watch), "junk": [list(j) for j in junk],
               "top_files": top_files, "dup_min": dup_min,
               "previous": previous or {}}
+    proc = None
     try:
-        proc = subprocess.run(build_command(), input=json.dumps(params),
-                              capture_output=True, text=True, timeout=timeout,
-                              cwd="/", env=dict(os.environ, LC_ALL="C"))
+        proc = subprocess.Popen(
+            build_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd="/",
+            env=dict(os.environ, LC_ALL="C"),
+        )
+        if on_proc is not None:
+            on_proc(proc)
+        stdout, stderr = proc.communicate(input=json.dumps(params), timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
         raise ScanError("Directory scan timed out after %ss" % timeout) from exc
+    except OSError as exc:
+        raise ScanError("Directory scan could not start: %s" % exc) from exc
+    finally:
+        if on_proc is not None:
+            on_proc(None)
     if proc.returncode != 0:
-        tail = (proc.stderr or "").strip().splitlines()[-1:] or ["no output"]
+        tail = (stderr or "").strip().splitlines()[-1:] or ["no output"]
         raise ScanError("Directory scan failed: %s" % tail[0])
     try:
-        return json.loads(proc.stdout)
+        return json.loads(stdout)
     except ValueError as exc:
         raise ScanError("Directory scan produced unreadable output") from exc

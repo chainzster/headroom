@@ -62,10 +62,15 @@ def csrf_token() -> str:
     return token
 
 
+def _json_dict() -> dict:
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
+
+
 def _check_csrf() -> bool:
     sent = request.headers.get("X-CSRF-Token") or ""
     if not sent and request.is_json:
-        sent = str((request.get_json(silent=True) or {}).get("csrf") or "")
+        sent = str(_json_dict().get("csrf") or "")
     if not sent:
         sent = str(request.form.get("csrf") or "")
     expected = session.get("csrf") or ""
@@ -101,6 +106,39 @@ def _decorate_look(look, links):
 def json_copy(value):
     import json
     return json.loads(json.dumps(value))
+
+
+def _copy_entries(entries):
+    out = []
+    for entry in entries or []:
+        row = dict(entry)
+        if "seasons" in row and isinstance(row["seasons"], list):
+            row["seasons"] = [dict(s) for s in row["seasons"]]
+        out.append(row)
+    return out
+
+
+def _prefix_avatars(watchers, prefix):
+    if not prefix or not watchers:
+        return watchers
+    out = []
+    for w in watchers:
+        if isinstance(w, dict):
+            av = w.get("avatar") or ""
+            if isinstance(av, str) and av.startswith("/avatar/"):
+                w = dict(w)
+                w["avatar"] = prefix + av
+        out.append(w)
+    return out
+
+
+def _prefix_entry_avatars(entries):
+    prefix = (request.script_root or "").rstrip("/")
+    if not prefix:
+        return
+    for entry in entries or []:
+        if entry.get("watchers"):
+            entry["watchers"] = _prefix_avatars(entry["watchers"], prefix)
 
 
 def _apply_keeps(entries):
@@ -142,6 +180,7 @@ def _align_disk_totals(data):
     reading = store.latest_reading()
     if not reading:
         return data
+    data = dict(data)
     used, total = int(reading["used"]), int(reading["total"])
     quota = dict(data.get("quota_raw") or {})
     quota["used"] = used
@@ -151,7 +190,8 @@ def _align_disk_totals(data):
     data["quota_raw"] = quota
     data["percent_raw"] = quota["percent"]
     source = {"used": used}
-    summary = data.get("summary") or {}
+    summary = dict(data.get("summary") or {})
+    junk_override = summary.get("junk_bytes")
     for row in summary.get("categories") or []:
         key = row.get("key")
         if key == "movies":
@@ -165,9 +205,10 @@ def _align_disk_totals(data):
         elif key == "other":
             source["other_only_bytes"] = int(row.get("bytes") or 0)
         elif key == "junk":
-            source["junk_bytes"] = int(row.get("bytes") or 0)
+            source["junk_bytes"] = int(junk_override if junk_override is not None else (row.get("bytes") or 0))
+    if "junk_bytes" not in source and junk_override is not None:
+        source["junk_bytes"] = int(junk_override or 0)
     split = model.categories.from_quota(source, data.get("entries") or [], used=used)
-    summary = dict(data.get("summary") or {})
     rows = []
     for row in summary.get("categories") or []:
         item = dict(row)
@@ -175,6 +216,8 @@ def _align_disk_totals(data):
             item["bytes"] = split[item["key"]]
         rows.append(item)
     summary["categories"] = rows
+    if "junk" in split:
+        summary["junk_bytes"] = split["junk"]
     data["summary"] = summary
     chart = data.get("chart")
     if chart:
@@ -198,6 +241,7 @@ def _live_storage(data):
     store = _store()
     if store is None or library.source_of(_cfg()) != "live":
         return data
+    data = dict(data)
     info = store.scan_info()
     report = store.display_reclaim_report()
     if info:
@@ -206,7 +250,9 @@ def _live_storage(data):
         report = library.clean_leftover_report(report, _cfg(), store, walk=False)
         data["report"] = report
         junk = sum(int(item.get("bytes") or 0) for item in report.get("junk") or [])
-        data["summary"]["junk_bytes"] = junk
+        summary = dict(data.get("summary") or {})
+        summary["junk_bytes"] = junk
+        data["summary"] = summary
     return data
 
 
@@ -243,7 +289,12 @@ def _decorate_fixes(found):
             row["poster_url"] = _poster_url(poster_id) if poster_id else ""
             row["links"] = model.entry_links({
                 "kind": "show" if row.get("media") == "tv" else "movie",
-                "links_src": {"tmdb": row.get("tmdb_id"), "tvdb": row.get("tvdb_id"), "rating_key": row.get("rating_key")},
+                "links_src": {
+                    "tmdb": row.get("tmdb_id"),
+                    "tvdb": row.get("tvdb_id"),
+                    "slug": row.get("slug"),
+                    "rating_key": row.get("rating_key"),
+                },
             }, links)
             rows.append(row)
             if row.get("needs_decision"):
@@ -299,13 +350,44 @@ def _swap_candidates(items):
             int(item.get("savings_bytes") or item.get("saving_bytes") or 0)] for item in items or []]
 
 
+def _base_context(active):
+    mode, error = _prepare()
+    state = _state()
+    if mode == "live" and not error:
+        state = "ready"
+    if error:
+        state = "error"
+    cfg = _cfg()
+    data = {}
+    if mode == "live" and not error:
+        view = model._RUNTIME.get("view")
+        if isinstance(view, dict):
+            data = view
+    return {
+        "version": __version__,
+        "state": state,
+        "active": active,
+        "reclaim_sub": "",
+        "library_fixes": _library_fixes(mode, data),
+        "source": mode,
+        "fixture_mode": mode == "fixture",
+        "service_error": error,
+        "can_delete": cfg.delete_allowed,
+        "csrf_token": csrf_token(),
+        "auth_enabled": cfg.auth_enabled,
+        "delete_tip": "" if cfg.delete_allowed else
+        "Set a password in config.ini before anything can be deleted.",
+        "sync": library.sync_status(cfg, _store()),
+    }
+
+
 def _context(active):
     mode, error = _prepare()
     state = _state()
     # Sample-data screens are fixture-only. Live pages keep serving the saved view.
     if mode == "live" and not error:
         state = "ready"
-    if error and state == "ready":
+    if error:
         state = "error"
     if state in ("loading", "error") and error:
         data = {
@@ -340,7 +422,7 @@ def _context(active):
             }
             data["percent_raw"] = percent
     else:
-        data = model.page_data(state if not error else "ready")
+        data = dict(model.page_data(state if not error else "ready"))
         data = _live_storage(data)
         data = _align_disk_totals(data)
     if "look" not in data:
@@ -356,10 +438,11 @@ def _context(active):
             data["chart"] = model.build_tree(data["entries"])
             data["tree"] = model.chart_slice(data["chart"], 3)
     links = model.link_settings(_cfg())
-    model.apply_key_users(data["entries"], _key_users())
+    entries_src = model.apply_key_users(_copy_entries(data["entries"]), _key_users())
     entries, oversized = model.decorate(
-        data["entries"], data["oversized"], links, _poster_url)
+        entries_src, list(data["oversized"]), links, _poster_url)
     _apply_keeps(entries)
+    _prefix_entry_avatars(entries)
     oversized = _without_kept(oversized, entries)
     swap_store = _store()
     swap_jobs = swap_store.replace_jobs() if swap_store is not None and mode == "live" else {}
@@ -421,7 +504,7 @@ def overview():
     context = _context("overview")
     seasons = model.season_list(context["entries"])
     ranked = [row for row in context["entries"] if row.get("kind") == "movie" and row.get("status") == "ranked" and not row.get("kept")]
-    ranked.extend(row for row in seasons if row.get("status") == "ranked")
+    ranked.extend(row for row in seasons if row.get("status") == "ranked" and not row.get("kept"))
     ranked.sort(key=lambda row: (-(row.get("index") or 0), row.get("title") or ""))
     context["next_entries"] = ranked
     return render_template(PAGES["overview"], **context)
@@ -437,13 +520,14 @@ def _reclaim_page(sub="ranked"):
     # Show rows stay off the ranked list. A show is kept or left unranked as a whole.
     folds = [row for row in context["entries"]
              if row.get("kind") == "show" and (row.get("kept") or row.get("status") != "ranked")]
-    context["entry_total"] = len(ranked) + len(folds) + len(season_entries)
+    unranked_seasons = [row for row in season_entries if row.get("status") != "ranked"]
+    context["entry_total"] = len(ranked) + len(folds) + len(unranked_seasons)
     if context["state"] == "ready":
         context["entries"] = ranked[:20]
     else:
         context["entries"] = ranked
     context["fold_entries"] = folds
-    context["season_entries"] = [row for row in season_entries if row.get("status") != "ranked"]
+    context["season_entries"] = unranked_seasons
     context["page_entries"] = [model.slim_reclaim_entry(row) if row.get("kind") != "season" else row
                                for row in context["entries"]]
     context["page_entries"].extend(
@@ -480,16 +564,18 @@ def reclaim_fixes():
 @bp.route("/fixes")
 def fixes_page():
     context = _context("fixes")
-    context["library_fixes"] = _decorate_fixes(context["library_fixes"])
     context["fix_job"] = fixes.job_status()
     groups = context["library_fixes"].get("groups") or []
-    context["fix_tab"] = next((group["key"] for group in groups if group.get("count")), "")
+    tab = next((group["key"] for group in groups if group.get("count")), "")
+    if not tab and context["library_fixes"].get("ignored"):
+        tab = "ignored"
+    context["fix_tab"] = tab
     return render_template("preview/fixes.html", **context)
 
 
 @bp.route("/more")
 def more():
-    return render_template("preview/more.html", **_context("more"))
+    return render_template("preview/more.html", **_base_context("more"))
 
 
 @bp.route("/api/reclaim/entries")
@@ -502,13 +588,13 @@ def api_reclaim_entries():
 
 @bp.route("/settings", methods=["GET", "POST"])
 def settings():
-    context = _context("settings")
+    if request.method == "POST" and not _check_csrf():
+        abort(400)
+    context = _base_context("settings")
     users = library.settings_users(_cfg(), _store())
     chosen = set(_key_users())
     store = _store()
     if request.method == "POST":
-        if not _check_csrf():
-            abort(400)
         if request.form.get("notify_prefs"):
             if store is not None:
                 alerts.save_prefs(_cfg(), store, {
@@ -560,17 +646,22 @@ def api_push():
 @bp.route("/api/push/subscribe", methods=["POST"])
 def api_push_subscribe():
     if not _check_csrf():
-        abort(400)
+        return jsonify({"ok": False, "error": "missing CSRF token"}), 400
     store = _store()
     if store is None:
-        abort(400)
-    body = request.get_json(silent=True) or {}
+        return jsonify({"ok": False, "error": "Store is unavailable."}), 400
+    body = _json_dict()
     endpoint = str(body.get("endpoint") or "").strip()
-    keys = body.get("keys") or {}
+    keys = body.get("keys")
+    if not isinstance(keys, dict):
+        return jsonify({"ok": False, "error": "That notification subscription is incomplete."}), 400
     p256dh = str(keys.get("p256dh") or "").strip()
     auth = str(keys.get("auth") or "").strip()
     if not endpoint.startswith("https://") or not p256dh or not auth:
         return jsonify({"ok": False, "error": "That notification subscription is incomplete."}), 400
+    bad_endpoint = push.validate_endpoint(endpoint)
+    if bad_endpoint:
+        return jsonify({"ok": False, "error": bad_endpoint}), 400
     label = str(body.get("label") or "").strip() or push.device_label(request.headers.get("User-Agent") or "")
     store.save_push_subscription(endpoint, p256dh, auth, label[:40])
     return jsonify({"ok": True, "devices": push.public_devices(store, endpoint)})
@@ -579,14 +670,18 @@ def api_push_subscribe():
 @bp.route("/api/push/unsubscribe", methods=["POST"])
 def api_push_unsubscribe():
     if not _check_csrf():
-        abort(400)
+        return jsonify({"ok": False, "error": "missing CSRF token"}), 400
     store = _store()
     if store is None:
-        abort(400)
-    body = request.get_json(silent=True) or {}
+        return jsonify({"ok": False, "error": "Store is unavailable."}), 400
+    body = _json_dict()
     endpoint = str(body.get("endpoint") or "").strip()
     if body.get("id") is not None:
-        store.delete_push_subscription_id(int(body.get("id")))
+        try:
+            sub_id = int(body.get("id"))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "Invalid device id."}), 400
+        store.delete_push_subscription_id(sub_id)
     elif endpoint:
         store.delete_push_subscription(endpoint)
     else:
@@ -597,11 +692,11 @@ def api_push_unsubscribe():
 @bp.route("/api/push/test", methods=["POST"])
 def api_push_test():
     if not _check_csrf():
-        abort(400)
+        return jsonify({"ok": False, "error": "missing CSRF token"}), 400
     store = _store()
     cfg = _cfg()
     if store is None:
-        abort(400)
+        return jsonify({"ok": False, "error": "Store is unavailable."}), 400
     if not store.list_push_subscriptions():
         return jsonify({"ok": False, "error": "Turn on notifications for this device first."}), 400
     root = (cfg.base_url or "").rstrip("/")
@@ -621,11 +716,14 @@ def api_push_test():
 @bp.route("/api/push/prefs", methods=["POST"])
 def api_push_prefs():
     if not _check_csrf():
-        abort(400)
+        return jsonify({"ok": False, "error": "missing CSRF token"}), 400
     store = _store()
     if store is None:
-        abort(400)
-    prefs = alerts.save_prefs(_cfg(), store, request.get_json(silent=True) or {})
+        return jsonify({"ok": False, "error": "Store is unavailable."}), 400
+    raw = request.get_json(silent=True)
+    if raw is not None and not isinstance(raw, dict):
+        return jsonify({"ok": False, "error": "Expected a JSON object."}), 400
+    prefs = alerts.save_prefs(_cfg(), store, raw or {})
     return jsonify({"ok": True, "prefs": prefs})
 
 
@@ -690,8 +788,11 @@ def api_incomplete_plan():
     _mode, error = _prepare()
     if error:
         return jsonify({"error": error}), 502
+    ids = _json_dict().get("ids")
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+        return jsonify({"error": "Invalid selection."}), 400
     try:
-        planned = removal.plan_partials(_cfg(), (request.get_json(silent=True) or {}).get("ids"), _store())
+        planned = removal.plan_partials(_cfg(), ids, _store())
     except removal.RemovalError as exc:
         return jsonify({"error": str(exc)}), exc.status
     return jsonify(planned)
@@ -705,8 +806,11 @@ def api_incomplete_delete():
     _mode, error = _prepare()
     if error:
         return jsonify({"error": error}), 502
+    ids = _json_dict().get("ids")
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+        return jsonify({"error": "Invalid selection."}), 400
     try:
-        result = removal.delete_partials(_cfg(), (request.get_json(silent=True) or {}).get("ids"), _store())
+        result = removal.delete_partials(_cfg(), ids, _store())
     except removal.RemovalError as exc:
         return jsonify({"error": str(exc)}), exc.status
     return jsonify(result)
@@ -830,11 +934,17 @@ def _kept_items(entries):
 def api_unkeep():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
-    ids = body.get("ids") or []
+    body = _json_dict()
+    raw_ids = body.get("ids")
+    if raw_ids is None:
+        ids = []
+    elif isinstance(raw_ids, list):
+        ids = list(raw_ids)
+    else:
+        return jsonify({"error": "ids must be a list"}), 400
     if body.get("id"):
-        ids = list(ids) + [body.get("id")]
-    ids = [str(item) for item in ids if item]
+        ids.append(body.get("id"))
+    ids = [str(item) for item in ids if isinstance(item, (str, int)) and str(item)]
     if not ids:
         return jsonify({"error": "id is required"}), 400
     kept = library.unkeep_many(_cfg(), ids, _store())
@@ -843,7 +953,9 @@ def api_unkeep():
 
 @bp.route("/api/replace/search")
 def api_replace_search():
-    _prepare()
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error}), 502
     item_id = str(request.args.get("id") or "")
     efficient = request.args.get("efficient") == "1"
     swap = request.args.get("swap") == "1"
@@ -858,8 +970,10 @@ def api_replace_grab():
     denied = _require_delete()
     if denied:
         return denied
-    _prepare()
-    body = request.get_json(silent=True) or {}
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error}), 502
+    body = _json_dict()
     try:
         episodes = body.get("episodes") if isinstance(body.get("episodes"), list) else None
         return jsonify(replace.grab(
@@ -877,8 +991,10 @@ def api_replace_add():
     denied = _require_delete()
     if denied:
         return denied
-    _prepare()
-    body = request.get_json(silent=True) or {}
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error}), 502
+    body = _json_dict()
     try:
         return jsonify(replace.add_to_radarr(_cfg(), str(body.get("id") or "")))
     except replace.ReplaceError as exc:
@@ -890,16 +1006,16 @@ def api_replace_start():
     denied = _require_delete()
     if denied:
         return denied
-    _prepare()
-    body = request.get_json(silent=True) or {}
-    if not isinstance(body, dict):
-        return jsonify({"error": "Pick at least one title."}), 400
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error}), 502
+    body = _json_dict()
     ids = body.get("ids") or []
     if not isinstance(ids, list):
         return jsonify({"error": "Pick at least one title."}), 400
     if body.get("id"):
         ids = list(ids) + [body.get("id")]
-    ids = list(dict.fromkeys(str(i) for i in ids if i))
+    ids = list(dict.fromkeys(str(i) for i in ids if isinstance(i, (str, int)) and str(i)))
     if not ids:
         return jsonify({"error": "Pick at least one title."}), 400
     if len(ids) > 200:
@@ -916,18 +1032,30 @@ def api_replace_start():
 def api_replace_status():
     if _store() is not None and not _store().replace_jobs():
         return jsonify({"jobs": {}})
-    _prepare()
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error, "jobs": replace.status(_cfg(), _store()).get("jobs") or {}}), 502
     return jsonify(replace.status(_cfg(), _store()))
 
 
 @bp.route("/api/library/item-detail")
 def api_item_detail():
     item_id = str(request.args.get("id") or "")
-    context = _context("reclaim")
-    entry = next((row for row in context["entries"] if row["id"] == item_id), None)
+    if not item_id:
+        abort(404)
+    _mode, error = _prepare()
+    if error:
+        abort(502)
+    data = model.page_data("ready")
+    links = model.link_settings(_cfg())
+    entries_src = model.apply_key_users(_copy_entries(data.get("entries") or []), _key_users())
+    entries, _oversized = model.decorate(entries_src, [], links, _poster_url)
+    _apply_keeps(entries)
+    _prefix_entry_avatars(entries)
+    entry = next((row for row in entries if row["id"] == item_id), None)
     season = None
     if entry is None and item_id.startswith("season-"):
-        for row in context["entries"]:
+        for row in entries:
             season = next((item for item in row.get("seasons") or [] if item.get("id") == item_id), None)
             if season is not None:
                 entry = row
@@ -940,7 +1068,10 @@ def api_item_detail():
 @bp.route("/api/library/item-history")
 def api_item_history():
     item_id = str(request.args.get("id") or "")
-    _prepare()
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error}), 502
+    prefix = (request.script_root or "").rstrip("/")
     if library.source_of(_cfg()) != "live":
         entry, show = _history_entry(item_id)
         if entry is None:
@@ -949,17 +1080,17 @@ def api_item_history():
             library_view = model.build_library()
             for row in library_view.get("oversized_src") or []:
                 if row.get("id") == item_id:
-                    return jsonify({"watchers": row.get("watchers") or []})
-        return jsonify({"watchers": entry.get("watchers") or []})
+                    return jsonify({"watchers": _prefix_avatars(row.get("watchers") or [], prefix)})
+        return jsonify({"watchers": _prefix_avatars(entry.get("watchers") or [], prefix)})
     entry, show = _history_entry(item_id)
     if entry is None:
         return jsonify({"error": "Unknown title."}), 404
     store = _store()
     cached = store.item_watch(item_id) if store is not None else None
     if cached is not None:
-        return jsonify({"watchers": cached})
+        return jsonify({"watchers": _prefix_avatars(cached, prefix)})
     # The saved summary is enough for the row. Do not scan history on the request.
-    return jsonify({"watchers": entry.get("watchers") or []})
+    return jsonify({"watchers": _prefix_avatars(entry.get("watchers") or [], prefix)})
 
 
 @bp.route("/api/chart")
@@ -998,7 +1129,7 @@ def api_plan():
         request.args.get("keep"), "keep" in request.args)
     if err:
         return jsonify({"error": err}), 400
-    entries = model.library_entries()
+    entries = _copy_entries(model.library_entries())
     model.apply_key_users(entries, _key_users())
     _apply_keeps(entries)
     return jsonify(model.plan(target, exclude, entries=entries, keep_ids=keep_ids))
@@ -1021,12 +1152,14 @@ def api_refresh():
 def api_keep():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
+    body = _json_dict()
     item_id = str(body.get("id") or "")
     if not item_id:
         return jsonify({"error": "id is required"}), 400
-    _prepare()
-    entries = model.library_entries()
+    _mode, error = _prepare()
+    if error:
+        return jsonify({"error": error}), 502
+    entries = _copy_entries(model.library_entries())
     _apply_keeps(entries)
     auth = request.authorization
     username = getattr(g, "auth_user", None) or (auth.username if auth is not None and auth.username else None)
@@ -1038,7 +1171,7 @@ def api_keep():
 def api_season_current():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
+    body = _json_dict()
     show_id = str(body.get("id") or "")
     try:
         season = int(body.get("season"))
@@ -1046,7 +1179,7 @@ def api_season_current():
         return jsonify({"error": "season is required"}), 400
     if not show_id.startswith("show-") or season <= 0:
         return jsonify({"error": "Pick a show and a season."}), 400
-    library.save_season_override(_cfg(), show_id, season)
+    library.save_season_override(_cfg(), show_id, season, _store())
     return jsonify({"ok": True, "id": show_id, "season": season})
 
 
@@ -1075,8 +1208,10 @@ def _fix_items(ids, group=""):
 def api_fixes_plan():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
+    body = _json_dict()
     ids = body.get("ids") or []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return jsonify({"error": "Select at least one item."}), 400
     try:
         items = _fix_items(ids, str(body.get("group") or ""))
     except RuntimeError as exc:
@@ -1090,17 +1225,25 @@ def api_fixes_plan():
 def api_fixes_run():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
+    cfg = _cfg()
+    mode = library.source_of(cfg)
+    if mode == "live" and not cfg.delete_allowed:
+        return jsonify({"error": "Deletion is disabled until a password is set."}), 403
+    body = _json_dict()
     ids = body.get("ids") or []
-    mode = library.source_of(_cfg())
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return jsonify({"error": "Select at least one item."}), 400
     try:
         items = _fix_items(ids, str(body.get("group") or ""))
     except RuntimeError as exc:
         return jsonify({"error": str(exc)}), 502
     if not items:
         return jsonify({"error": "Select at least one item."}), 400
+    blocked = [it for it in items if not it.get("selectable") or it.get("ambiguous") or it.get("needs_decision")]
+    if blocked:
+        return jsonify({"error": "Some selected items still need a decision before fixing."}), 400
     try:
-        job = fixes.start_job(_cfg(), _store(), items, fixture=(mode != "live"))
+        job = fixes.start_job(cfg, _store(), items, fixture=(mode != "live"))
     except RuntimeError as exc:
         return jsonify({"error": str(exc)}), 409
     return jsonify(job)
@@ -1109,7 +1252,15 @@ def api_fixes_run():
 @bp.route("/api/fixes/status")
 def api_fixes_status():
     store = _store()
-    mode, _err = _prepare()
+    mode, error = _prepare()
+    if error and mode == "live":
+        return jsonify({
+            "error": error,
+            "job": fixes.job_status(),
+            "log": store.fix_log() if store is not None else [],
+            "fixable": 0,
+            "count": 0,
+        }), 502
     found = _library_fixes(mode, model.page_data()) if mode else {"fixable": 0, "count": 0}
     return jsonify({
         "job": fixes.job_status(),
@@ -1128,29 +1279,18 @@ def api_fixes_candidates():
     mode, error = _prepare()
     if error and mode == "live":
         return jsonify({"error": error}), 502
-    items = _fix_items([item_id])
+    try:
+        items = _fix_items([item_id])
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 502
     if not items:
         return jsonify({"error": "Unknown fix item."}), 404
     item = items[0]
     try:
         res = fixes.lookup_candidates(_cfg(), item, query=query, fixture=(mode != "live"))
-    except Exception as exc:
+    except (ServiceError, ValueError, OSError) as exc:
         return jsonify({"error": str(exc)}), 502
-    # If this is a missing-TMDb movie with a single confident match and no custom query, auto-save it
-    confident = res.get("confident")
-    auto_applied = False
-    if not query and confident and confident.get("tmdb_id") and item.get("media") != "tv" and "no TMDb id" in (item.get("warning") or ""):
-        match_data = {
-            "tmdb_id": str(confident["tmdb_id"]),
-            "title": str(confident.get("title") or ""),
-            "year": int(confident.get("year") or 0),
-        }
-        if mode != "live":
-            fixes._FIXTURE_MATCHES[item_id] = match_data
-        elif _store() is not None:
-            _store().set_fix_match(item_id, match_data)
-        auto_applied = True
-    res["auto_applied"] = auto_applied
+    res["auto_applied"] = False
     res["id"] = item_id
     return jsonify(res)
 
@@ -1159,12 +1299,16 @@ def api_fixes_candidates():
 def api_fixes_match():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
+    body = _json_dict()
     item_id = str(body.get("id") or "").strip()
     tmdb_id = str(body.get("tmdb_id") or "").strip()
     tvdb_id = str(body.get("tvdb_id") or "").strip()
     if not item_id or (not tmdb_id and not tvdb_id):
         return jsonify({"error": "id and tmdb_id or tvdb_id are required"}), 400
+    try:
+        year = int(body.get("year") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"error": "year must be a number"}), 400
     mode, error = _prepare()
     if error and mode == "live":
         return jsonify({"error": error}), 502
@@ -1172,7 +1316,7 @@ def api_fixes_match():
         "tmdb_id": tmdb_id,
         "tvdb_id": tvdb_id,
         "title": str(body.get("title") or ""),
-        "year": int(body.get("year") or 0),
+        "year": year,
     }
     if mode != "live":
         fixes._FIXTURE_MATCHES[item_id] = match_data
@@ -1186,7 +1330,7 @@ def api_fixes_match():
 def api_fixes_ignore():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
-    body = request.get_json(silent=True) or {}
+    body = _json_dict()
     item_id = str(body.get("id") or "").strip()
     ignored = bool(body.get("ignored", True))
     if not item_id:
@@ -1198,8 +1342,8 @@ def api_fixes_ignore():
     if ignored:
         all_found = _library_fixes(mode, data, include_ignored=True)
         target = None
-        for g in all_found.get("groups") or []:
-            for it in g.get("items") or []:
+        for grp in all_found.get("groups") or []:
+            for it in grp.get("items") or []:
                 if it.get("id") == item_id:
                     target = it
                     break
@@ -1249,8 +1393,8 @@ def api_remove_plan():
     if error:
         return jsonify({"error": error}), 502
     try:
-        selection = removal.normalise_selection((request.get_json(silent=True) or {}).get("items"))
-        entries = model.library_entries()
+        selection = removal.normalise_selection(_json_dict().get("items"))
+        entries = _copy_entries(model.library_entries())
         _apply_keeps(entries)
         # plan() rebuilds the library; kept flags from the file must already be saved.
         planned = removal.plan(_cfg(), selection, _store())
@@ -1272,7 +1416,7 @@ def api_remove():
     if error:
         return jsonify({"error": error}), 502
     try:
-        selection = removal.normalise_selection((request.get_json(silent=True) or {}).get("items"))
+        selection = removal.normalise_selection(_json_dict().get("items"))
         result = removal.execute(_cfg(), selection, _store())
     except removal.RemovalError as exc:
         return jsonify({"error": str(exc)}), exc.status
@@ -1307,19 +1451,24 @@ def avatar(user_id):
 
 @bp.route("/art/<entry_id>")
 def art(entry_id):
-    if library.source_of(_cfg()) == "live":
+    if not entry_id or len(entry_id) > 128 or "/" in entry_id or "\\" in entry_id or ".." in entry_id:
+        abort(404)
+    mode = library.source_of(_cfg())
+    tried_live = False
+    if mode == "live":
+        tried_live = True
         try:
             cached = library.poster_bytes(_cfg(), _store(), entry_id)
-        except ServiceError:
+        except (ServiceError, OSError):
             cached = None
         if cached:
             body, content_type = cached
             return _cached_art(body, content_type)
     mode, error = _prepare()
-    if mode == "live" and not error:
+    if mode == "live" and not error and not tried_live:
         try:
             cached = library.poster_bytes(_cfg(), _store(), entry_id)
-        except ServiceError:
+        except (ServiceError, OSError):
             cached = None
         if cached:
             body, content_type = cached
@@ -1389,13 +1538,19 @@ def register_redirects(app):
     @app.route("/preview/")
     @app.route("/preview/<path:rest>")
     def preview_redirect(rest=""):
-        target = "/" + rest if rest else "/"
+        clean = (rest or "").lstrip("/")
+        if "\\" in clean or "\r" in clean or "\n" in clean:
+            clean = ""
+        target = "/" + clean if clean else "/"
         mapping = {
             "/api/directories": "/api/library/directories",
             "/api/history": "/api/library/history",
         }
         target = mapping.get(target, target)
-        query = request.query_string.decode("ascii")
+        query = request.query_string.decode("utf-8", "replace")
         if query:
             target += "?" + query
-        return redirect((request.script_root or "") + target, code=302)
+        root = auth_mod.app_root(request, _cfg())
+        prefix = root.rstrip("/")
+        candidate = (prefix + target) if prefix else target
+        return redirect(auth_mod.safe_next_url(candidate, root), code=302)

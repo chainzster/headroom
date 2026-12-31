@@ -89,7 +89,7 @@
     return typeof window.PublicKeyCredential !== "undefined" && !!navigator.credentials && window.isSecureContext;
   }
 
-  if (!webauthnSupported()) {
+  if (!webauthnSupported() || !hasPasskeys) {
     if (passkeyWrap) passkeyWrap.hidden = true;
     if (passwordBtn) passwordBtn.classList.add("btn-primary");
   }
@@ -117,6 +117,10 @@
     return out;
   }
 
+  function parseJsonResponse(r) {
+    return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, data: d }; });
+  }
+
   function runPasskeyLogin(mediation) {
     if (!webauthnSupported()) return;
     if (mediation !== "conditional") {
@@ -125,35 +129,47 @@
       if (passkeyBtn) passkeyBtn.disabled = true;
     }
     var controller = new AbortController();
+    var verifying = false;
     if (mediation === "conditional") conditionalAbort = controller;
 
     fetch(pkOptsUrl, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: "{}"
+      body: "{}",
+      signal: controller.signal
     }).then(function (resp) {
       if (!resp.ok) throw new Error("Could not start passkey sign-in.");
-      return resp.json();
+      return resp.json().catch(function () { throw new Error("Could not start passkey sign-in."); });
     }).then(function (opts) {
       var getArgs = { publicKey: prepareRequestOptions(opts), signal: controller.signal };
       if (mediation) getArgs.mediation = mediation;
       return navigator.credentials.get(getArgs);
     }).then(function (cred) {
       if (!cred) throw new Error("No passkey selected.");
+      verifying = true;
       return fetch(pkVerifyUrl, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ credential: serializeAssertion(cred), next: nextUrl })
-      }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); });
+      }).then(parseJsonResponse);
     }).then(function (res) {
       if (!res.ok || !res.data.ok) {
         throw new Error((res.data && res.data.error) || "Passkey sign-in failed.");
       }
       window.location.replace(res.data.next || nextUrl);
     }).catch(function (err) {
-      if (mediation === "conditional") return;
+      if (mediation === "conditional") {
+        if (conditionalAbort === controller) conditionalAbort = null;
+        if (verifying) {
+          showError(errorBox, (err && err.message) || "Passkey sign-in failed.");
+          if (hasPasskeys) setTimeout(function () {
+            if (!conditionalAbort && (!offerStep || offerStep.hidden)) runPasskeyLogin("conditional");
+          }, 200);
+        }
+        return;
+      }
       if (passkeyBtn) passkeyBtn.disabled = false;
       if (err && (err.name === "AbortError" || err.name === "NotAllowedError")) return;
       showError(errorBox, (err && err.message) || "Passkey sign-in failed.");
@@ -189,9 +205,7 @@
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: username, password: password, next: nextUrl })
-      }).then(function (r) {
-        return r.json().then(function (d) { return { ok: r.ok, data: d }; });
-      }).then(function (res) {
+      }).then(parseJsonResponse).then(function (res) {
         if (!res.ok || !res.data.ok) {
           if (passwordBtn) passwordBtn.disabled = false;
           showError(errorBox, (res.data && res.data.error) || "Sign-in failed.");
@@ -230,7 +244,7 @@
         body: "{}"
       }).then(function (resp) {
         if (!resp.ok) throw new Error("Could not start passkey setup.");
-        return resp.json();
+        return resp.json().catch(function () { throw new Error("Could not start passkey setup."); });
       }).then(function (opts) {
         return navigator.credentials.create({ publicKey: prepareCreationOptions(opts) });
       }).then(function (cred) {
@@ -241,7 +255,7 @@
           credentials: "same-origin",
           headers: { "Content-Type": "application/json", "X-CSRF-Token": postLoginCsrf },
           body: JSON.stringify({ credential: serializeAttestation(cred), name: name })
-        }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); });
+        }).then(parseJsonResponse);
       }).then(function (res) {
         if (!res.ok || !res.data.ok) {
           throw new Error((res.data && res.data.error) || "Could not save passkey.");

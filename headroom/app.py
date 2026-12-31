@@ -12,6 +12,7 @@ from typing import Optional
 
 import os
 import secrets
+import tempfile
 
 from flask import Flask, Response, g, jsonify, request, send_from_directory
 
@@ -64,12 +65,19 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["SESSION_COOKIE_PATH"] = cfg.base_url or "/"
+    os.makedirs(cfg.data_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(cfg.data_dir, 0o700)
+    except OSError:
+        pass
     app.secret_key = _secret_key(cfg)
     rate_limiter = auth_mod.LoginRateLimiter()
     app.config["HEADROOM_RATE_LIMITER"] = rate_limiter
+    if cfg.auth_enabled:
+        auth_mod.sync_credentials_fingerprint(cfg, store)
     from .push import ensure_vapid
     vapid = ensure_vapid(cfg.data_dir)
-    install_redaction(list(cfg.secrets()) + [vapid["private_pem"]])
+    install_redaction(list(cfg.secrets()) + [vapid["private_pem"], app.secret_key])
     library.prime_saved_view(cfg, store)
     library.start_warm(cfg, store)
 
@@ -77,7 +85,7 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
     def require_auth():
         if not cfg.auth_enabled or auth_mod.is_public_request(request):
             return None
-        if auth_mod.authenticate_request(request, cfg, store) is not None:
+        if auth_mod.authenticate_request(request, cfg, store, rate_limiter=rate_limiter) is not None:
             return None
         return auth_mod.unauthenticated_response(request, cfg)
 
@@ -103,6 +111,13 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
         page = titles.get(request.endpoint)
         if not page:
             return None
+        if request.endpoint == "preview.reclaim" and request.args.get("view") == "never":
+            return None
+        if request.endpoint == "preview.reclaim_look":
+            from .preview import LOOK_SUB, LOOK_VIEWS
+            kind = (request.view_args or {}).get("kind")
+            if kind not in LOOK_VIEWS and kind not in LOOK_SUB.values():
+                return None
         navigation = request.headers.get("Sec-Fetch-Mode") == "navigate"
         accepts_html = "text/html" in (request.headers.get("Accept") or "")
         if not navigation and not accepts_html:
@@ -118,6 +133,16 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
             auth_mod.set_device_cookie(resp, refresh_token, request, cfg)
         elif getattr(g, "clear_device_cookie", False) and not request.path.startswith("/api/auth/login") and not request.path.startswith("/api/auth/passkey/login"):
             auth_mod.clear_device_cookie(resp, request, cfg)
+        if auth_mod.is_secure_request(request, cfg):
+            raw_cookies = resp.headers.getlist("Set-Cookie")
+            if any(c.startswith("session=") and "Secure" not in c for c in raw_cookies):
+                updated = [
+                    (c + "; Secure") if (c.startswith("session=") and "Secure" not in c) else c
+                    for c in raw_cookies
+                ]
+                resp.headers.remove("Set-Cookie")
+                for c in updated:
+                    resp.headers.add("Set-Cookie", c)
         if request.path.startswith("/api/") or request.path == "/login":
             resp.headers["Cache-Control"] = "no-store"
         elif request.path.startswith("/static/"):
@@ -135,6 +160,9 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
             resp.vary.add("Accept")
             resp.vary.add("Sec-Fetch-Mode")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
         return resp
 
     def _app_root():
@@ -289,23 +317,42 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
             sent = sent or auth.split(" ", 1)[1].strip()
         return bool(sent) and hmac.compare_digest(sent, expected)
 
+    hook_lock = threading.Lock()
+    hook_pending: set[str] = set()
+    hook_running = False
+
     def _hook(source):
+        nonlocal hook_running
         if not cfg.library_webhook_token:
             return jsonify({"error": "webhook token is not configured"}), 404
         if not _hook_token_ok():
             return jsonify({"error": "bad webhook token"}), 403
         library.mark_dirty(store, source)
-        threading.Thread(
-            target=_hook_job, args=(cfg, store, source),
-            name="hook-" + source, daemon=True,
-        ).start()
+        start = False
+        with hook_lock:
+            hook_pending.add(source)
+            if not hook_running:
+                hook_running = True
+                start = True
+        if start:
+            threading.Thread(
+                target=_hook_worker,
+                name="hook-worker", daemon=True,
+            ).start()
         return jsonify({"ok": True, "source": source}), 202
 
-    def _hook_job(cfg, store, source):
-        try:
-            library.targeted(cfg, store, source)
-        except Exception:
-            log.exception("Webhook sync failed")
+    def _hook_worker():
+        nonlocal hook_running
+        while True:
+            with hook_lock:
+                if not hook_pending:
+                    hook_running = False
+                    return
+                source = hook_pending.pop()
+            try:
+                library.targeted(cfg, store, source)
+            except Exception:
+                log.exception("Webhook sync failed")
 
     @app.route("/hooks/sonarr", methods=["POST"])
     def hook_sonarr():
@@ -333,8 +380,12 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
 
 def _secret_key(cfg: Config) -> str:
     folder = cfg.data_dir
-    os.makedirs(folder, exist_ok=True)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, "session.key")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     try:
         with open(path, encoding="utf-8") as fh:
             value = fh.read().strip()
@@ -343,10 +394,18 @@ def _secret_key(cfg: Config) -> str:
     except OSError:
         pass
     value = secrets.token_hex(32)
+    tmp_path = None
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_path = tempfile.mkstemp(prefix=".session.key.", dir=folder)
+        os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(value)
+        os.replace(tmp_path, path)
+        tmp_path = None
     except OSError:
-        pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return value

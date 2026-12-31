@@ -611,6 +611,31 @@ def _swap_basis(item_id: str) -> Optional[Dict]:
     return None
 
 
+def _season_no(row: Dict) -> Optional[int]:
+    val = row.get("seasonNumber")
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+_SWAP_LOCKS_MASTER = threading.Lock()
+_SWAP_LOCKS: Dict[str, threading.Lock] = {}
+_QUEUE_LOCK = threading.Lock()
+_UPGRADE_REJECTION_WORDS = ("upgrade", "existing", "equal", "cutoff", "already exists", "not an upgrade")
+
+
+def _swap_lock(item_id: str) -> threading.Lock:
+    with _SWAP_LOCKS_MASTER:
+        lock = _SWAP_LOCKS.get(item_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SWAP_LOCKS[item_id] = lock
+        return lock
+
+
 def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
                      efficient: bool, target: Optional[int], expected: Optional[int] = None,
                      hdr: bool = False, swap: bool = False, basis: Optional[Dict] = None) -> List[Dict]:
@@ -647,14 +672,41 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
     if stall_context and stall_context.get("episode_id") is not None:
         partial = True
     if not partial:
-        packs = _record(sonarr.releases(series_id=int(series_id), season_number=int(season)), current, current_res)
+        raw_packs = sonarr.releases(series_id=int(series_id), season_number=int(season))
+        # Reject single-episode releases even when fullSeason is omitted.
+        season_packs = [item for item in (raw_packs or []) if _is_season_pack(item)]
+        packs = _record(season_packs, current, current_res)
         found = [row for row in (
             _accept(item, current, current_res, efficient, target, expected, hdr, swap) for item in packs
         ) if row]
         if found:
+            for row in found:
+                row["full_season"] = True
             return found
     return _episode_bundle(
         sonarr, int(series_id), int(season), current, current_res, efficient, target, expected, hdr, swap, basis)
+
+
+_SINGLE_EP_RE = re.compile(r"S\d{1,2}E\d{1,3}(?!-?E\d)", re.I)
+
+
+def _is_season_pack(item: Dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    full_flag = item.get("fullSeason")
+    if full_flag is True:
+        return True
+    if full_flag is False:
+        return False
+    if item.get("episodeNumber") or item.get("episodeId"):
+        return False
+    eps = item.get("episodes")
+    if isinstance(eps, list) and len(eps) == 1:
+        return False
+    title = str(item.get("title") or "")
+    if _SINGLE_EP_RE.search(title):
+        return False
+    return True
 
 
 def _episode_expected(episode: Dict) -> Optional[int]:
@@ -676,7 +728,7 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
         sonarr, series_id, sonarr.episodes(series_id, include_file=True))
     episodes = [
         ep for ep in raw_episodes
-        if int(ep.get("seasonNumber") or -1) == season and ep.get("hasFile") and ep.get("id")
+        if _season_no(ep) == season and ep.get("hasFile") and ep.get("id")
     ]
     stall_context = _STALL_SEARCH.get()
     if stall_context and stall_context.get("episode_id") is not None:
@@ -695,7 +747,9 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
         info = episode.get("episodeFile") or {}
         file_bytes = int(info.get("size") or 0) or max(current // max(len(episodes), 1), 1)
         expected_file = _episode_expected(episode) if swap else None
-        return sonarr.releases(episode_id=int(episode["id"])), file_bytes, expected_file
+        ep_id = int(episode["id"])
+        ep_file_id = int(info["id"]) if info.get("id") is not None else None
+        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, ep_id, ep_file_id
 
     # Sonarr can take more than a minute per episode. Search at most three
     # episodes at once, and stop if an episode has no suitable replacement.
@@ -716,19 +770,22 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
                 results = [future.result() for future in futures]
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
-        for episode, (raw, file_bytes, episode_expected) in zip(batch, results):
+        for raw, file_bytes, episode_expected, ep_id, ep_file_id in results:
             _record(raw, file_bytes, current_res)
             options = []
             for release in raw:
                 row = _accept(release, file_bytes, current_res, efficient, None, episode_expected, hdr, swap)
                 if row:
+                    row["episode_id"] = ep_id
+                    if ep_file_id is not None:
+                        row["episode_file_id"] = ep_file_id
                     options.append(row)
             if not options:
                 return []
             options.sort(key=lambda row: (_release_preference(row), -int(row["saved_bytes"]),
                                           -int(row["seeders"])))
             selected = dict(options[0])
-            selected["episode_id"] = int(episode["id"])
+            selected["episode_id"] = ep_id
             chosen.append(selected)
     new_bytes = sum(int(row["bytes"]) for row in chosen)
     saved = current - new_bytes
@@ -759,6 +816,8 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
         "seeders": min(int(row.get("seeders") or 0) for row in chosen),
         "quality": best.get("quality") or "",
         "episodes": chosen,
+        "episode_ids": [row["episode_id"] for row in chosen if row.get("episode_id") is not None],
+        "episode_file_ids": [row["episode_file_id"] for row in chosen if row.get("episode_file_id") is not None],
     }]
 
 
@@ -776,6 +835,9 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
         "guid": guid,
         "indexer_id": indexer_id,
     }
+    if episodes:
+        job["episode_ids"] = [int(r["episode_id"]) for r in episodes if r.get("episode_id") is not None]
+        job["episode_file_ids"] = [int(r["episode_file_id"]) for r in episodes if r.get("episode_file_id") is not None]
     previous = dict((store.replace_jobs() if store is not None else {}).get(item_id) or {})
     if previous.get("background"):
         for key in ("background", "swap", "efficient", "notified", "saved_bytes", "release_bytes", "release_title"):
@@ -790,15 +852,20 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
             store.save_replace_job(item_id, job)
         return {"ok": True, "pending": False, "fixture": True, "state": "grabbed",
                 "message": job["message"]}
+    grabbed_ep_ids: List[int] = []
     try:
-        _grab_release(cfg, item_id, guid, indexer_id, episodes)
+        grabbed_ep_ids = _grab_release(cfg, item_id, guid, indexer_id, episodes)
     except ServiceError as exc:
         if store is not None:
             failed = dict(job)
+            if grabbed_ep_ids:
+                failed["grabbed_episode_ids"] = grabbed_ep_ids
             failed.update({"state": "failed",
                            "message": "The grab failed, so the current file was left in place."})
             store.save_replace_job(item_id, failed)
         raise ReplaceError("The grab failed, so the current file was left in place. %s" % exc, 502) from None
+    if grabbed_ep_ids:
+        job["grabbed_episode_ids"] = grabbed_ep_ids
     if job.get("background"):
         grabbed_at = time.time()
         job.update(grabbed_at=grabbed_at, attempt=1)
@@ -821,16 +888,20 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
 
 
 def _grab_release(cfg: Config, item_id: str, guid: str, indexer_id: int,
-                  episodes: Optional[List[Dict]]) -> None:
+                  episodes: Optional[List[Dict]]) -> List[int]:
     if item_id.startswith("movie-"):
         Radarr(cfg.radarr_url, cfg.radarr_api_key).grab(guid, indexer_id)
-        return
+        return []
     sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
     if episodes:
+        grabbed: List[int] = []
         for row in episodes:
             sonarr.grab(str(row.get("guid") or ""), int(row.get("indexer_id") or 0))
-        return
+            if row.get("episode_id") is not None:
+                grabbed.append(int(row["episode_id"]))
+        return grabbed
     sonarr.grab(guid, indexer_id)
+    return []
 
 
 def _start_finish(cfg: Config, store, item_id: str) -> None:
@@ -866,9 +937,24 @@ _ADVANCE_GUARD = threading.Lock()
 _ADVANCE_LOCKS = {}
 
 
+def _match_queue_download(row: Dict, job: Dict) -> bool:
+    """If the job recorded a guid/title/downloadId, match against it when possible."""
+    dl_ids = {str(x).lower() for x in (job.get("download_ids") or []) if x}
+    if job.get("download_id"):
+        dl_ids.add(str(job["download_id"]).lower())
+    if dl_ids:
+        row_dl = str(row.get("downloadId") or "").lower()
+        return bool(row_dl and row_dl in dl_ids)
+    return True
+
+
 @_serialized_swap
 def advance_swap(cfg: Config, store, item_id: str) -> bool:
-    """Move one swap forward. Returns True when the job is finished."""
+    """Move one swap forward. Serialized per item_id. Returns True when finished."""
+    return _advance_swap_locked(cfg, store, item_id)
+
+
+def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
     jobs = store.replace_jobs() if store is not None else {}
     job = dict(jobs.get(item_id) or {})
     if swap_done(job) or job.get("state") in ("grabbed", "failed", "no_release"):
@@ -950,6 +1036,7 @@ def advance_swap(cfg: Config, store, item_id: str) -> bool:
         library.mark_dirty(store, "library")
         return True
     queued = _queue_rows(cfg, item_id)
+    queued = [row for row in queued if _match_queue_download(row, job)]
     if any(str(row.get("trackedDownloadState") or "").lower() in ("importing", "imported") for row in queued):
         # Radarr or Sonarr is importing this download itself. Let it finish.
         job["state"] = "downloading"
@@ -969,10 +1056,11 @@ def advance_swap(cfg: Config, store, item_id: str) -> bool:
         store.save_replace_job(item_id, job)
         return False
     folder = _output_folder(ready[0])
+    dl_id = str(ready[0].get("downloadId") or "")
     if not folder:
         return False
     try:
-        imported = _import_replacement(cfg, item_id, folder)
+        imported = _import_replacement(cfg, item_id, folder, download_id=dl_id)
     except (ServiceError, ReplaceError) as exc:
         if isinstance(exc, ServiceError) and _import_race(exc):
             # The manager may have imported the download while we were asking
@@ -1077,7 +1165,8 @@ def _advance_episode_swap(cfg: Config, store, item_id: str, job: Dict,
             pending.append(row)
             continue
         try:
-            result = _import_replacement(cfg, item_id, folder)
+            dl_id = str(row.get("downloadId") or "")
+            result = _import_replacement(cfg, item_id, folder, download_id=dl_id)
             if result == "needs_replace":
                 from . import safe_import
                 job["individual_import"] = True
@@ -1143,7 +1232,7 @@ def _current_bytes(cfg: Config, item_id: str) -> int:
         _prefix, series_id, season = item_id.split("-")
         total = 0
         for episode_file in Sonarr(cfg.sonarr_url, cfg.sonarr_api_key).episode_files(int(series_id)):
-            if int(episode_file.get("seasonNumber") or -1) == int(season):
+            if _season_no(episode_file) == int(season):
                 total += int(episode_file.get("size") or 0)
         return total
     return 0
@@ -1163,11 +1252,11 @@ def _queue_rows(cfg: Config, item_id: str) -> List[Dict]:
         for row in sonarr.queue():
             if int(row.get("seriesId") or 0) != int(series_id):
                 continue
-            season_no = row.get("seasonNumber")
+            season_no = _season_no(row)
             # Sonarr v3 omits seasonNumber on individual episode downloads.
             if season_no is None and row.get("episodeId"):
                 if episodes is None:
-                    episodes = {int(ep["id"]): ep.get("seasonNumber")
+                    episodes = {int(ep["id"]): _season_no(ep)
                                 for ep in sonarr.episodes(int(series_id)) if ep.get("id") is not None}
                 season_no = episodes.get(int(row["episodeId"]))
             if season_no is not None and int(season_no) == int(season):
@@ -1184,20 +1273,32 @@ def _queue_failed(row: Dict) -> bool:
 def _download_ready(row: Dict) -> bool:
     status = str(row.get("status") or "").lower()
     state = str(row.get("trackedDownloadState") or "").lower()
-    return status in ("completed", "warning") or state in ("importpending", "importblocked", "imported")
+    sizeleft = row.get("sizeleft")
+    if sizeleft is not None and int(sizeleft or 0) > 0:
+        return False
+    return status == "completed" or state in ("importpending", "importblocked")
 
 
 def _output_folder(row: Dict) -> str:
     return str(row.get("outputPath") or row.get("downloadPath") or "")
 
 
+def _is_upgrade_rejection(rejection: Any) -> bool:
+    reason = str(rejection.get("reason") if isinstance(rejection, dict) else rejection or "").lower()
+    return any(word in reason for word in _UPGRADE_REJECTION_WORDS)
+
+
 def _rejection_needs_replace(rows: List[Dict]) -> bool:
+    """Return True ONLY if at least one file has rejections and ALL rejections are upgrade/existing."""
+    saw_rejection = False
     for row in rows:
-        for rejection in row.get("rejections") or []:
-            reason = str(rejection.get("reason") or rejection or "").lower()
-            if "upgrade" in reason or "existing" in reason or "equal" in reason:
-                return True
-    return False
+        rejs = list(row.get("rejections") or [])
+        if not rejs:
+            continue
+        saw_rejection = True
+        if not all(_is_upgrade_rejection(rej) for rej in rejs):
+            return False
+    return saw_rejection
 
 
 MISSING_TITLE_MESSAGE = "The title is no longer in the library. The current file was not removed by this swap."
@@ -1253,7 +1354,44 @@ def _download_imports(found: List[Dict], folder: str, library_folder: str = "") 
     return out
 
 
-def _import_replacement(cfg: Config, item_id: str, folder: str) -> str:
+def _build_manual_import_payload(item_id: str, rows: List[Dict], download_id: str = "") -> List[Dict]:
+    payload = []
+    for row in rows:
+        path = row.get("path") or ""
+        if not path:
+            continue
+        if item_id.startswith("movie-"):
+            movie_id = int(item_id.split("-", 1)[1])
+            entry = {
+                "path": path,
+                "movieId": movie_id,
+                "quality": row.get("quality") or {},
+                "languages": row.get("languages") or [],
+            }
+        else:
+            _prefix, series_id, _season = item_id.split("-")
+            ep_ids = []
+            for ep in row.get("episodes") or []:
+                if isinstance(ep, dict) and ep.get("id") is not None:
+                    ep_ids.append(int(ep["id"]))
+            if not ep_ids and row.get("episodeIds"):
+                ep_ids = [int(eid) for eid in row["episodeIds"]]
+            entry = {
+                "path": path,
+                "seriesId": int(series_id),
+                "episodeIds": ep_ids,
+                "quality": row.get("quality") or {},
+                "languages": row.get("languages") or [],
+            }
+        dl = download_id or row.get("downloadId") or ""
+        if dl:
+            entry["downloadId"] = str(dl)
+        payload.append(entry)
+    return payload
+
+
+def _import_replacement(cfg: Config, item_id: str, folder: str,
+                        download_id: str = "", episode_ids: Optional[set] = None) -> str:
     if item_id.startswith("movie-"):
         radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
         movie_id = int(item_id.split("-", 1)[1])
@@ -1272,9 +1410,12 @@ def _import_replacement(cfg: Config, item_id: str, folder: str) -> str:
             return "needs_replace"
         if any(row.get("rejections") for row in found):
             raise ReplaceError("Radarr rejected the replacement.")
-        radarr.manual_import_files(found)
+        payload = _build_manual_import_payload(item_id, found, download_id=download_id)
+        if not payload:
+            raise ReplaceError("Radarr returned no importable files.")
+        radarr.manual_import_files(payload)
         return "imported"
-    _prefix, series_id, season = item_id.split("-")
+    _prefix, series_id, _season = item_id.split("-")
     sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
     found = sonarr.manual_import(folder, int(series_id))
     if found:
@@ -1285,6 +1426,11 @@ def _import_replacement(cfg: Config, item_id: str, folder: str) -> str:
             if path:
                 path = os.path.normpath(path)
                 if path != root and not path.startswith(root.rstrip("/") + "/"):
+                    continue
+            if episode_ids:
+                row_eps = {int(ep["id"]) for ep in (row.get("episodes") or []) if isinstance(ep, dict) and ep.get("id") is not None}
+                row_eps.update(int(eid) for eid in (row.get("episodeIds") or []))
+                if row_eps and not (row_eps & episode_ids):
                     continue
             filtered.append(row)
         if not filtered:
@@ -1297,13 +1443,19 @@ def _import_replacement(cfg: Config, item_id: str, folder: str) -> str:
         return "needs_replace"
     if any(row.get("rejections") for row in found):
         raise ReplaceError("Sonarr rejected the replacement.")
-    sonarr.manual_import_files(found)
+    payload = _build_manual_import_payload(item_id, found, download_id=download_id)
+    if not payload:
+        raise ReplaceError("Sonarr returned no importable files.")
+    sonarr.manual_import_files(payload)
     return "imported"
 
 
-def _remove_current(cfg: Config, store, entry: Dict, folder: str = "") -> None:
+def _remove_current(cfg: Config, store, entry: Dict, folder: str = "",
+                    episode_ids: Optional[set] = None,
+                    episode_file_ids: Optional[set] = None) -> tuple:
     item_id = str(entry.get("id") or "")
-    paths = []
+    paths: List[str] = []
+    old_hashes: set = set()
     if item_id.startswith("movie-"):
         radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
         movie = radarr.movie(int(item_id.split("-", 1)[1]))
@@ -1313,6 +1465,9 @@ def _remove_current(cfg: Config, store, entry: Dict, folder: str = "") -> None:
             raise ReplaceError("Radarr has no movie file to remove.")
         if movie_file.get("path"):
             paths.append(movie_file.get("path"))
+        dl_id = movie_file.get("downloadId") or movie.get("downloadId") or ""
+        if dl_id:
+            old_hashes.add(str(dl_id).lower())
         radarr.delete_movie_file(int(file_id))
         if not movie.get("monitored"):
             movie["monitored"] = True
@@ -1323,7 +1478,9 @@ def _remove_current(cfg: Config, store, entry: Dict, folder: str = "") -> None:
         _prefix, series_id, season = item_id.split("-")
         sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
         files = sonarr.episode_files(int(series_id))
-        episodes = {int(ep["id"]): ep for ep in sonarr.episodes(int(series_id)) if ep.get("id")}
+        episodes_raw = sonarr.episodes(int(series_id))
+        episodes = {int(ep["id"]): ep for ep in episodes_raw if ep.get("id")}
+        allowed_file_ids = set(episode_file_ids) if episode_file_ids else set()
         if folder:
             root = os.path.normpath(folder)
             wanted = set()
@@ -1344,42 +1501,73 @@ def _remove_current(cfg: Config, store, entry: Dict, folder: str = "") -> None:
             linked = {int(ep.get("episodeFileId") or 0) for ident, ep in episodes.items() if ident in wanted}
             files = [f for f in files if int(f.get("id") or 0) in linked
                      or int(f.get("episodeId") or 0) in wanted]
+        elif episode_ids:
+            for ep in episodes_raw:
+                if ep.get("id") is not None and int(ep["id"]) in episode_ids and ep.get("episodeFileId"):
+                    allowed_file_ids.add(int(ep["episodeFileId"]))
         removed = 0
         for episode_file in files:
+            fid = episode_file.get("id")
+            if fid is None:
+                continue
+            if allowed_file_ids and int(fid) not in allowed_file_ids:
+                continue
+            if not allowed_file_ids and episode_ids:
+                ep_id = int(episode_file.get("episodeId") or 0)
+                if ep_id not in episode_ids:
+                    continue
             season_no = episode_file.get("seasonNumber")
             if season_no is None:
                 linked = episodes.get(int(episode_file.get("episodeId") or 0)) or {}
                 season_no = linked.get("seasonNumber")
-            if int(season_no or -1) != int(season):
+            if season_no is None or int(season_no) != int(season):
                 continue
             if episode_file.get("path"):
                 paths.append(episode_file.get("path"))
-            sonarr.delete_episode_file(int(episode_file["id"]))
+            dl_id = episode_file.get("downloadId") or ""
+            if dl_id:
+                old_hashes.add(str(dl_id).lower())
+            sonarr.delete_episode_file(int(fid))
             removed += 1
         if not removed:
             raise ReplaceError("Sonarr has no episode files for that season.")
-    _remove_torrents(cfg, paths)
+    return paths, old_hashes
 
 
-def _remove_torrents(cfg: Config, paths: List[str]) -> None:
-    if not cfg.tr_enabled or not paths:
+def _remove_torrents(cfg: Config, paths: List[str],
+                     old_hashes: Optional[set] = None,
+                     exclude_hashes: Optional[set] = None,
+                     exclude_paths: Optional[set] = None) -> None:
+    if not cfg.tr_enabled or (not paths and not old_hashes):
         return
     client = library._torrent_client(cfg)
     if client is None:
         return
     torrents = transmission.list_torrents(client)
-    ids = []
+    canon_targets = {os.path.realpath(p) for p in paths if p}
+    wanted_hashes = {str(h).lower() for h in (old_hashes or set()) if h}
+    blocked_hashes = {str(h).lower() for h in (exclude_hashes or set()) if h}
+    blocked_paths = {os.path.realpath(p) for p in (exclude_paths or set()) if p}
+    to_remove: List[str] = []
     for torrent in torrents:
-        torrent_paths = [str(path).lower() for path in (torrent.get("paths") or [])]
-        name = str(torrent.get("name") or "").lower()
-        if any(
-            path and (path.lower() in torrent_paths or any(path.lower().endswith(item) or item.endswith(path.lower()) for item in torrent_paths)
-                      or (name and name in path.lower()))
-            for path in paths
-        ):
-            ids.append(int(torrent["id"]))
-    if ids:
-        transmission.remove_torrents(client, ids, delete_data=True)
+        t_hash = str(torrent.get("hash") or "").lower()
+        if not t_hash or t_hash in blocked_hashes:
+            continue
+        t_files = [os.path.realpath(p) for p in (torrent.get("files") or []) if p]
+        t_paths = [os.path.realpath(p) for p in (torrent.get("paths") or []) if p]
+        if blocked_paths and any(p in blocked_paths or any(p.startswith(bp + os.sep) for bp in blocked_paths) for p in (t_files or t_paths)):
+            continue
+        matched = False
+        if wanted_hashes and t_hash in wanted_hashes:
+            matched = True
+        elif t_files and canon_targets and all(p in canon_targets for p in t_files):
+            matched = True
+        elif not t_files and t_paths and canon_targets and all(p in canon_targets for p in t_paths):
+            matched = True
+        if matched and t_hash not in to_remove:
+            to_remove.append(t_hash)
+    if to_remove:
+        transmission.remove_torrents(client, to_remove, delete_data=True)
 
 
 def add_to_radarr(cfg: Config, item_id: str) -> Dict[str, Any]:
@@ -1396,13 +1584,18 @@ def add_to_radarr(cfg: Config, item_id: str) -> Dict[str, Any]:
     profiles = radarr.quality_profiles()
     if not folders or not profiles:
         raise ReplaceError("Radarr has no root folder or quality profile.")
-    path = entry.get("path") or ""
+    path = match.norm_path(entry.get("path") or "")
     folder = folders[0]
+    best_len = -1
     for candidate in folders:
-        root = str(candidate.get("path") or "")
-        if root and path.startswith(root):
-            folder = candidate
-            break
+        root = match.norm_path(str(candidate.get("path") or ""))
+        if not root:
+            continue
+        prefix = root if root == os.sep else root + os.sep
+        if path == root or path.startswith(prefix):
+            if len(root) > best_len:
+                best_len = len(root)
+                folder = candidate
     try:
         radarr.add_movie({
             "title": entry.get("title"),
@@ -1741,7 +1934,6 @@ def _replacement_confirmed(cfg: Config, item_id: str, job: Dict, now_bytes: int)
 
 def _recover_failed_jobs(cfg: Config, store) -> None:
     """Reconcile saved failures with the manager without grabbing another release."""
-    checked = False
     now = time.time()
     for item_id, original in list(store.replace_jobs().items()):
         job = dict(original)
@@ -1757,7 +1949,6 @@ def _recover_failed_jobs(cfg: Config, store) -> None:
         legacy = _recoverable_failure(job)
         if not legacy and last and now - last < 60:
             continue
-        checked = True
         try:
             now_bytes = _current_bytes(cfg, item_id)
             completed = _replacement_confirmed(cfg, item_id, job, now_bytes)
@@ -1871,8 +2062,13 @@ def status(cfg: Config, store) -> Dict[str, Any]:
     if not jobs:
         return {"jobs": {}}
     now = time.time()
-    if library.source_of(cfg) == "live" and now - _queue_checked["at"] >= _QUEUE_GAP:
-        _queue_checked["at"] = now
+    should_check = False
+    if library.source_of(cfg) == "live":
+        with _QUEUE_LOCK:
+            if now - _queue_checked["at"] >= _QUEUE_GAP:
+                _queue_checked["at"] = now
+                should_check = True
+    if should_check:
         _recover_failed_jobs(cfg, store)
         jobs = store.replace_jobs()
         for item_id, job in list(jobs.items()):
@@ -1887,10 +2083,12 @@ def status(cfg: Config, store) -> Dict[str, Any]:
                         view = library.published_view(store)
                         model.set_live(True)
                         model.use_runtime(None, int(time.time()), view)
-                    advance_swap(cfg, store, item_id)
+                    if advance_swap(cfg, store, item_id):
+                        _finish_notice(cfg, store, item_id)
                 except ServiceError:
-                    break
-        jobs = store.replace_jobs()
+                    continue
+                except Exception:
+                    log.exception("Background swap check failed for %s", item_id)
     for item_id, job in list(jobs.items()):
         if job.get("background") and not job.get("notified") and job.get("state") in ("grabbed", "failed"):
             _finish_notice(cfg, store, item_id)

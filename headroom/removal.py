@@ -46,6 +46,7 @@ def _entries() -> Dict[str, Dict]:
             "manager": "Plex", "kept": False, "media": item.get("media") or "",
             "kept_path": item.get("kept_path") or "",
             "kept_label": item.get("kept_label") or "",
+            "section_id": item.get("section_id") or "",
         }
     return rows
 
@@ -54,23 +55,50 @@ def _season_map(entry: Dict) -> Dict[str, Dict]:
     return {season["id"]: season for season in entry.get("seasons") or []}
 
 
+def _season_no(row: Dict) -> Optional[int]:
+    val = row.get("seasonNumber")
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _canon(path: str) -> str:
+    if not path:
+        return ""
+    return os.path.realpath(os.path.expanduser(str(path)))
+
+
 def normalise_selection(raw: Any) -> List[Dict]:
     if not isinstance(raw, list) or not raw:
         raise RemovalError("Select at least one item")
-    out = []
+    merged: Dict[str, List[str]] = {}
+    order: List[str] = []
     for item in raw:
         if not isinstance(item, dict) or not item.get("id"):
             raise RemovalError("Each item needs an id")
         seasons = item.get("seasons") or []
         if seasons and not isinstance(seasons, list):
             raise RemovalError("seasons must be a list")
-        out.append({"id": str(item["id"]), "seasons": [str(s) for s in seasons]})
-    return out
+        ident = str(item["id"])
+        clean_seasons = list(dict.fromkeys(str(s) for s in seasons))
+        if ident not in merged:
+            merged[ident] = clean_seasons
+            order.append(ident)
+        else:
+            existing = merged[ident]
+            for sid in clean_seasons:
+                if sid not in existing:
+                    existing.append(sid)
+    return [{"id": ident, "seasons": merged[ident]} for ident in order]
 
 
 def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
-    entries = _entries()
-    library.apply_keeps(list(entries.values()), library.load_keeps(cfg) or [])
+    selection = normalise_selection(selection)
+    entries = {k: dict(v) for k, v in _entries().items()}
+    library.apply_keeps(list(entries.values()), library.load_keeps(cfg, store) or [])
     items = []
     bytes_total = 0
     actions = []
@@ -81,12 +109,12 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
         if entry.get("kept"):
             raise RemovalError("%s is on the keep list" % entry["title"])
         if entry["kind"] == "show" and str(entry["id"]).startswith(("plex-show-", "disk-show-")):
-            files = [str(path) for path in (entry.get("files") or []) if path]
+            files = _plex_files(entry, store, tv=True)
             items.append({
-                "id": entry["id"], "kind": "movie", "title": entry["title"],
+                "id": entry["id"], "kind": "movie", "handler": "plex", "title": entry["title"],
                 "bytes": entry["bytes"], "seasons": [],
                 "whole": True, "torrent": False, "files": files,
-                "section_id": "", "media": "tv",
+                "section_id": str(entry.get("section_id") or ""), "media": "tv",
             })
             bytes_total += int(entry["bytes"])
             actions.append({
@@ -97,14 +125,15 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
             })
         elif entry["kind"] == "movie" and (
                 entry.get("manager") == "Plex" or str(entry["id"]).startswith(("plex-", "disk-", "copy-", "tvcopy-"))):
-            files = _plex_files(entry, store)
+            files = _plex_files(entry, store, tv=str(entry.get("id") or "").startswith("tvcopy-") or entry.get("media") == "tv")
             items.append({
-                "id": entry["id"], "kind": "movie", "title": entry["title"],
+                "id": entry["id"], "kind": "movie", "handler": "plex", "title": entry["title"],
                 "bytes": entry["bytes"], "seasons": [],
                 "whole": True, "torrent": False, "files": files,
-                "section_id": entry.get("section_id") or "",
+                "section_id": str(entry.get("section_id") or ""),
                 "kept_path": entry.get("kept_path") or "",
                 "kept_label": entry.get("kept_label") or "",
+                "media": entry.get("media") or "",
             })
             bytes_total += int(entry["bytes"])
             actions.append({
@@ -115,7 +144,7 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
             })
         elif entry["kind"] == "movie":
             items.append({
-                "id": entry["id"], "kind": "movie", "title": entry["title"],
+                "id": entry["id"], "kind": "movie", "handler": "radarr", "title": entry["title"],
                 "bytes": entry["bytes"], "seasons": [],
                 "whole": True, "torrent": bool(entry.get("torrent")),
             })
@@ -128,7 +157,9 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
             })
         elif entry["kind"] == "show":
             seasons = _season_map(entry)
-            wanted = chosen["seasons"] or [s["id"] for s in entry.get("seasons") or [] if s.get("default")]
+            wanted = list(dict.fromkeys(
+                chosen["seasons"] or [s["id"] for s in entry.get("seasons") or [] if s.get("default")]
+            ))
             picked = []
             for season_id in wanted:
                 season = seasons.get(season_id)
@@ -137,10 +168,15 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
                 picked.append(season)
             if not picked:
                 raise RemovalError("Select at least one season of %s" % entry["title"])
-            whole = len(picked) == len(seasons) and len(seasons) > 0
+            picked_ids = {s["id"] for s in picked}
+            whole = picked_ids == set(seasons.keys()) and len(seasons) > 0
+            if whole and entry.get("total_seasons") and int(entry["total_seasons"]) > len(seasons):
+                whole = False
             size = sum(int(s["bytes"]) for s in picked)
             items.append({
-                "id": entry["id"], "kind": "show", "title": entry["title"],
+                "id": entry["id"], "kind": "show",
+                "handler": "sonarr_series" if whole else "sonarr_seasons",
+                "title": entry["title"],
                 "bytes": size, "whole": whole,
                 "seasons": [{"id": s["id"], "number": s["number"], "bytes": s["bytes"],
                              "role": s.get("role")} for s in picked],
@@ -155,7 +191,6 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
                     "detail": "Remove from Sonarr and delete all episodes. Sonarr won’t add this show again automatically.",
                 })
             else:
-                numbers = ", ".join(str(s["number"]) for s in picked)
                 actions.append({
                     "service": "Sonarr",
                     "action": "delete seasons",
@@ -165,7 +200,13 @@ def plan(cfg: Config, selection: List[Dict], store=None) -> Dict:
         else:
             raise RemovalError("Unknown item %s" % chosen["id"])
 
-    torrent_ids = _torrent_ids(cfg, items, store)
+    torrent_map = _torrent_hashes_by_item(cfg, items, store)
+    torrent_ids: List[str] = []
+    for item in items:
+        item["torrents"] = torrent_map.get(item["id"], [])
+        for h in item["torrents"]:
+            if h not in torrent_ids:
+                torrent_ids.append(h)
     if torrent_ids:
         actions.append({
             "service": "Transmission",
@@ -194,10 +235,11 @@ def _sync_after_delete(cfg: Config, store) -> None:
 def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
     planned = plan(cfg, selection, store)
     if library.source_of(cfg) == "fixture":
-        _FIXTURE_REMOVED.update(item["id"] for item in planned["items"])
-        for item in planned["items"]:
-            for season in item.get("seasons") or []:
-                _FIXTURE_REMOVED.add(season["id"])
+        with _FIXTURE_LOCK:
+            _FIXTURE_REMOVED.update(item["id"] for item in planned["items"])
+            for item in planned["items"]:
+                for season in item.get("seasons") or []:
+                    _FIXTURE_REMOVED.add(season["id"])
         return {"ok": True, "bytes": planned["bytes"], "count": planned["count"],
                 "deleted": [item["id"] for item in planned["items"]],
                 "results": [{"id": item["id"], "title": item["title"], "ok": True}
@@ -206,37 +248,48 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
 
     radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key)
     sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
-    index = library.cached_index(cfg, store)
     done = []
+    failed_ids = set()
     results = []
     freed = 0
     for item in planned["items"]:
+        handler = item.get("handler")
         try:
-            if item["kind"] == "movie" and str(item["id"]).startswith(("plex-", "disk-", "copy-", "tvcopy-")):
+            if handler == "plex" or (not handler and item["kind"] == "movie" and str(item["id"]).startswith(("plex-", "disk-", "copy-", "tvcopy-"))):
                 _delete_plex_movie(cfg, store, item)
-            elif item["kind"] == "movie":
+            elif handler == "radarr" or (not handler and item["kind"] == "movie"):
                 movie_id = int(item["id"].split("-", 1)[1])
                 radarr.delete_movie(movie_id)
-            elif item["whole"] and str(item["id"]).startswith(("plex-show-", "disk-show-")):
-                _delete_plex_movie(cfg, store, item)
-            elif item["whole"]:
+            elif handler == "sonarr_series" or (not handler and item["whole"]):
                 series_id = int(item["id"].split("-", 1)[1])
                 sonarr.delete_series(series_id)
             else:
                 series_id = int(item["id"].split("-", 1)[1])
-                _delete_seasons(sonarr, index, series_id, item["seasons"])
+                _delete_seasons(sonarr, {}, series_id, item["seasons"])
             done.append(item["id"])
             freed += int(item["bytes"])
             results.append({"id": item["id"], "title": item["title"], "ok": True})
-        except (ServiceError, RemovalError) as exc:
+        except (ServiceError, RemovalError, OSError) as exc:
+            failed_ids.add(item["id"])
             results.append({"id": item["id"], "title": item["title"], "ok": False,
                             "error": str(exc)})
-    if planned["torrents"] and done:
+    # Only remove torrents belonging exclusively to succeeded items (never failed items).
+    failed_torrents = set()
+    for item in planned["items"]:
+        if item["id"] in failed_ids:
+            failed_torrents.update(item.get("torrents") or [])
+    torrents_to_remove: List[str] = []
+    for item in planned["items"]:
+        if item["id"] in done:
+            for h in item.get("torrents") or []:
+                if h and h not in failed_torrents and h not in torrents_to_remove:
+                    torrents_to_remove.append(h)
+    if torrents_to_remove:
         try:
             client = library._torrent_client(cfg)
             if client is None:
                 raise RemovalError("Transmission is not configured, so the torrent was left in place", 502)
-            transmission.remove_torrents(client, planned["torrents"], delete_data=True)
+            transmission.remove_torrents(client, torrents_to_remove, delete_data=True)
         except (transmission.TransmissionError, RemovalError) as exc:
             results.append({"id": "", "title": "Transmission", "ok": False, "error": str(exc)})
     library.invalidate()
@@ -248,10 +301,10 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
             "deleted": done, "results": results, "fixture": False}
 
 
-def _plex_files(entry: Dict, store=None) -> List[str]:
+def _plex_files(entry: Dict, store=None, tv: bool = False) -> List[str]:
     files = [str(path) for path in (entry.get("files") or []) if path]
     roots = _movie_roots(store)
-    if str(entry.get("id") or "").startswith("tvcopy-") or entry.get("media") == "tv":
+    if tv or str(entry.get("id") or "").startswith(("tvcopy-", "plex-show-", "disk-show-")) or entry.get("media") == "tv":
         roots = roots + _tv_roots(store)
     if not files:
         raise RemovalError("%s is listed, but its files are outside the library folders" % entry["title"])
@@ -279,27 +332,46 @@ def _tv_roots(store) -> List[str]:
     return [str(root) for root in roots if root]
 
 
+def _safe_unlink(path: str, roots: List[str], label: str = "movie") -> Optional[str]:
+    """Delete a file or symlink safely without following symlinks to their targets."""
+    if os.path.islink(path):
+        parent = os.path.dirname(path)
+        if not space.paths_under([parent], roots):
+            raise RemovalError("Refusing to delete a file outside the %s folders" % label, 409)
+        os.unlink(path)
+        return os.path.realpath(parent)
+    real = os.path.realpath(path)
+    if not space.paths_under([real], roots):
+        raise RemovalError("Refusing to delete a file outside the %s folders" % label, 409)
+    if os.path.isfile(real):
+        os.remove(real)
+    return os.path.dirname(real)
+
+
 def _delete_plex_movie(cfg: Config, store, item: Dict) -> None:
     roots = _movie_roots(store)
     if str(item.get("id") or "").startswith(("tvcopy-", "plex-show-", "disk-show-")) or item.get("media") == "tv":
         roots = roots + _tv_roots(store)
+    roots_real = {os.path.realpath(root) for root in roots if root}
     for path in item.get("files") or []:
-        real = os.path.realpath(path)
-        if not space.paths_under([real], roots):
-            raise RemovalError("Refusing to delete a file outside the movie folders", 409)
-        if os.path.isfile(real):
-            os.remove(real)
-        folder = os.path.dirname(real)
-        # Never remove a Movies root, even when the last loose file in it is gone.
-        roots_real = {os.path.realpath(root) for root in roots}
-        if (folder not in roots_real and space.paths_under([folder], roots)
-                and os.path.isdir(folder) and not os.listdir(folder)):
-            os.rmdir(folder)
-    db_path = localdb.detect_plex(cfg.plex_db_path) or ""
-    token = plex.token_near_db(db_path)
+        folder = _safe_unlink(path, roots, "movie")
+        # Never remove a library root, even when the last loose file in it is gone.
+        if (folder and folder not in roots_real and space.paths_under([folder], roots)
+                and os.path.isdir(folder)):
+            try:
+                if not os.listdir(folder):
+                    os.rmdir(folder)
+            except OSError:
+                pass
     section = str(item.get("section_id") or "")
-    if cfg.plex_url and token and section:
-        plex.refresh_section(cfg.plex_url, token, section)
+    if section:
+        try:
+            from . import fixes
+            server_url, token = fixes.plex_access(cfg)
+            if server_url and token:
+                plex.refresh_section(server_url, token, section)
+        except ServiceError as exc:
+            log.warning("Plex refresh failed after delete: %s", exc)
 
 
 def _delete_seasons(sonarr: Sonarr, index: Dict, series_id: int, seasons: List[Dict]) -> None:
@@ -307,69 +379,140 @@ def _delete_seasons(sonarr: Sonarr, index: Dict, series_id: int, seasons: List[D
     wanted = {int(season["number"]) for season in seasons}
     changed = False
     for season in series.get("seasons") or []:
-        number = int(season.get("seasonNumber") or 0)
-        if number in wanted and season.get("monitored"):
+        number = _season_no(season)
+        if number is not None and number in wanted and season.get("monitored"):
             season["monitored"] = False
             changed = True
     if changed:
         sonarr.update_series(series)
     files = _episode_files(sonarr, series_id)
-    for episode in files:
-        if int(episode.get("seasonNumber") or 0) in wanted and episode.get("id") is not None:
-            sonarr.delete_episode_file(int(episode["id"]))
+    try:
+        for episode in files:
+            number = _season_no(episode)
+            if number is not None and number in wanted and episode.get("id") is not None:
+                sonarr.delete_episode_file(int(episode["id"]))
+    finally:
+        with _EPISODE_LOCK:
+            _EPISODE_CACHE.pop(int(series_id), None)
 
 
-def _torrent_ids(cfg: Config, items: List[Dict], store=None) -> List[int]:
+def _torrent_owns_only(torrent: Dict, target_paths: set) -> bool:
+    """Return True only when every file owned by this torrent is in target_paths."""
+    t_files = [_canon(p) for p in (torrent.get("files") or []) if p]
+    if t_files:
+        return all(p in target_paths for p in t_files)
+    t_paths = [_canon(p) for p in (torrent.get("paths") or []) if p]
+    if not t_paths:
+        return False
+    return all(p in target_paths for p in t_paths)
+
+
+def _torrent_hashes_by_item(cfg: Config, items: List[Dict], store=None) -> Dict[str, List[str]]:
     if library.source_of(cfg) == "fixture" or not cfg.tr_enabled:
-        return []
+        return {}
+    client = library._torrent_client(cfg)
+    if client is None:
+        return {}
+    try:
+        torrents = transmission.list_torrents(client)
+    except transmission.TransmissionError:
+        return {}
+    if not torrents:
+        return {}
     try:
         index = library.cached_index(cfg, store)
     except library.LibraryError:
-        return []
-    torrents = index.get("torrents") or []
-    paths = []
-    hashes = set()
+        index = {}
+    sonarr = None
+    out: Dict[str, List[str]] = {}
     for item in items:
-        if item["kind"] == "movie" and str(item["id"]).startswith(("plex-", "disk-", "copy-", "tvcopy-")):
-            paths.extend(item.get("files") or [])
+        item_paths: set = set()
+        item_hashes: set = set()
+        item_id = str(item["id"])
+        is_copy = item_id.startswith(("copy-", "tvcopy-"))
+        if item["kind"] == "movie" and item_id.startswith(("plex-", "disk-", "copy-", "tvcopy-")):
+            for p in item.get("files") or []:
+                c = _canon(p)
+                if c:
+                    item_paths.add(c)
         elif item["kind"] == "movie":
-            movie = (index.get("movies") or {}).get(int(item["id"].split("-", 1)[1])) or {}
-            paths.extend(library._movie_paths(movie))
+            movie = (index.get("movies") or {}).get(int(item_id.split("-", 1)[1])) or {}
+            mf_path = ((movie.get("movieFile") or {}).get("path")) or ""
+            if mf_path:
+                item_paths.add(_canon(mf_path))
+            folder = _canon(movie.get("path") or "")
+            if folder and len((index.get("movies") or {})) >= 0:
+                # Only treat movie folder as owned if no other movie shares it.
+                shared = sum(
+                    1 for other in (index.get("movies") or {}).values()
+                    if _canon(other.get("path") or "") == folder
+                )
+                if shared <= 1 and mf_path:
+                    item_paths.add(folder)
             info = ((movie.get("movieFile") or {}).get("downloadId")
                     or movie.get("downloadId") or "")
             if info:
-                hashes.add(str(info).lower())
+                item_hashes.add(str(info).lower())
         else:
-            series_id = int(item["id"].split("-", 1)[1])
+            series_id = int(item_id.split("-", 1)[1])
             wanted = {int(season["number"]) for season in item.get("seasons") or []}
-            sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
-            for episode in _episode_files(sonarr, series_id):
-                if int(episode.get("seasonNumber") or 0) in wanted:
-                    path = match.norm_path(episode.get("path") or "")
-                    if path:
-                        paths.append(path)
-    found = []
-    for torrent in torrents:
-        hit = torrent.get("hash") and torrent["hash"] in hashes
-        if not hit:
-            hit = library._paths_hit(paths, [torrent])
-        if hit and torrent.get("id") is not None and torrent["id"] not in found:
-            found.append(int(torrent["id"]))
+            if sonarr is None:
+                sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key)
+            try:
+                ep_files = _episode_files(sonarr, series_id)
+            except ServiceError:
+                ep_files = []
+            for episode in ep_files:
+                number = _season_no(episode)
+                if number is not None and number in wanted:
+                    c = _canon(episode.get("path") or "")
+                    if c:
+                        item_paths.add(c)
+        matched: List[str] = []
+        for torrent in torrents:
+            t_hash = (torrent.get("hash") or "").lower()
+            if not t_hash:
+                continue
+            if item_hashes and t_hash in item_hashes and not is_copy:
+                # For single-season delete, ensure the torrent isn't a larger multi-season pack.
+                if item["kind"] == "movie" or item.get("whole") or _torrent_owns_only(torrent, item_paths):
+                    if t_hash not in matched:
+                        matched.append(t_hash)
+                    continue
+            if item_paths and _torrent_owns_only(torrent, item_paths):
+                if t_hash not in matched:
+                    matched.append(t_hash)
+        if matched:
+            out[item_id] = matched
+    return out
+
+
+def _torrent_ids(cfg: Config, items: List[Dict], store=None) -> List[str]:
+    found: List[str] = []
+    for hashes in _torrent_hashes_by_item(cfg, items, store).values():
+        for h in hashes:
+            if h not in found:
+                found.append(h)
     return found
 
 
+_EPISODE_LOCK = threading.Lock()
 _EPISODE_CACHE = {}  # type: Dict[int, tuple]
 
 
 def _episode_files(sonarr: Sonarr, series_id: int) -> List[Dict]:
-    cached = _EPISODE_CACHE.get(int(series_id))
-    if cached and time.time() - cached[0] < 120:
-        return cached[1]
-    files = sonarr.episode_files(int(series_id))
-    _EPISODE_CACHE[int(series_id)] = (time.time(), files)
+    key = int(series_id)
+    with _EPISODE_LOCK:
+        cached = _EPISODE_CACHE.get(key)
+        if cached and time.time() - cached[0] < 120:
+            return list(cached[1])
+    files = sonarr.episode_files(key)
+    with _EPISODE_LOCK:
+        _EPISODE_CACHE[key] = (time.time(), list(files))
     return files
 
 
+_FIXTURE_LOCK = threading.Lock()
 _FIXTURE_REMOVED = set()  # type: set
 
 
@@ -393,9 +536,16 @@ def plan_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
     index = _partial_index(cfg, store)
     items = []
     total = 0
+    seen_ids = set()
+    with _FIXTURE_LOCK:
+        removed_snapshot = set(_FIXTURE_REMOVED)
     for raw in raw_ids:
-        item = index.get(str(raw))
-        if item is None or str(raw) in _FIXTURE_REMOVED:
+        rid = str(raw)
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        item = index.get(rid)
+        if item is None or rid in removed_snapshot:
             raise RemovalError("Unknown leftover file")
         items.append({
             "id": item["id"], "name": item.get("name") or item.get("path"),
@@ -413,22 +563,34 @@ def plan_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
 def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
     planned = plan_partials(cfg, raw_ids, store)
     if library.source_of(cfg) == "fixture":
-        _FIXTURE_REMOVED.update(item["id"] for item in planned["items"])
+        with _FIXTURE_LOCK:
+            _FIXTURE_REMOVED.update(item["id"] for item in planned["items"])
         return {"ok": True, "bytes": planned["bytes"], "count": planned["count"], "fixture": True}
-    roots = _partial_roots(cfg)
-    active = library._active_download_paths(cfg)
+    roots = _partial_roots(cfg, store)
+    # Fail closed if Transmission is enabled and cannot be queried.
+    if cfg.tr_enabled:
+        client = library._torrent_client(cfg)
+        if client is None:
+            raise RemovalError("Cannot verify active downloads while Transmission is unconfigured", 503)
+        try:
+            rows = transmission.list_torrents(client)
+            active = library._claimed_download_paths(rows)
+        except transmission.TransmissionError as exc:
+            raise RemovalError("Cannot verify active downloads while Transmission is unreachable: %s" % exc, 503)
+    else:
+        active = []
     deleted = []
     for item in planned["items"]:
-        path = os.path.realpath(item["path"])
-        name = os.path.basename(path).lower()
+        raw_path = item["path"]
+        name = os.path.basename(raw_path).lower()
         if not (name.endswith(".part") or name.endswith(".cyberducksegment")):
             raise RemovalError("Refusing to delete a file that is not a partial download", 409)
-        if not roots or not any(space.paths_under([path], [root]) for root in roots):
+        if not roots or not space.paths_under([os.path.dirname(raw_path) if os.path.islink(raw_path) else raw_path], roots):
             raise RemovalError("Refusing to delete a file outside the download folders", 409)
-        if library._path_claimed(path, active):
+        real = os.path.realpath(raw_path)
+        if library._path_claimed(raw_path, active) or library._path_claimed(real, active):
             raise RemovalError("%s is still downloading" % item["name"], 409)
-        if os.path.isfile(path):
-            os.remove(path)
+        _safe_unlink(raw_path, roots, "download")
         deleted.append(item["id"])
     library.invalidate()
     if store is not None:
@@ -437,17 +599,31 @@ def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
     return {"ok": True, "bytes": planned["bytes"], "count": len(deleted), "fixture": False}
 
 
-def _partial_roots(cfg: Config) -> List[str]:
+def _partial_roots(cfg: Config, store=None) -> List[str]:
     scan = os.path.expanduser(cfg.scan_path or "")
     roots = list(space.download_roots(scan))
-    if scan and os.path.isdir(scan) and scan not in roots:
-        roots.append(scan)
+    for extra in (cfg.tr_download_dirs or ()):
+        if extra:
+            expanded = os.path.expanduser(str(extra))
+            if os.path.isdir(expanded) and expanded not in roots:
+                roots.append(expanded)
+    if store is not None:
+        state = store.library_state() or {}
+        space_roots = ((state.get("payloads") or {}).get("space.json") or {}).get("roots") or {}
+        for kind in ("movies", "tv"):
+            for extra in space_roots.get(kind) or ():
+                if extra:
+                    expanded = os.path.expanduser(str(extra))
+                    if os.path.isdir(expanded) and expanded not in roots:
+                        roots.append(expanded)
     return roots
 
 
 def fixture_removed() -> set:
-    return set(_FIXTURE_REMOVED)
+    with _FIXTURE_LOCK:
+        return set(_FIXTURE_REMOVED)
 
 
 def reset_fixture_removed() -> None:
-    _FIXTURE_REMOVED.clear()
+    with _FIXTURE_LOCK:
+        _FIXTURE_REMOVED.clear()

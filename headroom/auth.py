@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import posixpath
 import secrets
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -34,6 +36,11 @@ COOKIE_NAME = "headroom_device"
 COOKIE_MAX_AGE = 400 * 86400  # 400 days (browser upper cap), rolled forward daily
 COOKIE_REFRESH_INTERVAL = 86400  # re-set cookie at most once per 24 hours
 CHALLENGE_TTL = 300  # 5 minutes
+_PASSWORD_SEM = threading.Semaphore(4)
+_PASSKEY_LOCK = threading.Lock()
+_CHALLENGE_LOCK = threading.Lock()
+_CHALLENGES: Dict[str, Dict[str, Any]] = {}
+_CHALLENGE_CAP = 1024
 
 # Static assets allowed without authentication so the sign-in page renders cleanly.
 PUBLIC_STATIC_FILES = frozenset({
@@ -63,15 +70,31 @@ def generate_device_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _trusted_proxy(req) -> bool:
+    return req.remote_addr in ("127.0.0.1", "::1", None)
+
+
 def _first_header(req, name: str) -> str:
+    if not _trusted_proxy(req):
+        return ""
     raw = req.headers.get(name) or ""
     if not raw:
         return ""
     return raw.split(",", 1)[0].strip()
 
 
+def _rightmost_header(req, name: str) -> str:
+    if not _trusted_proxy(req):
+        return ""
+    raw = req.headers.get(name) or ""
+    if not raw:
+        return ""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts[-1] if parts else ""
+
+
 def client_ip(req) -> str:
-    forwarded = _first_header(req, "X-Forwarded-For")
+    forwarded = _rightmost_header(req, "X-Forwarded-For")
     if forwarded:
         return forwarded
     return req.remote_addr or "unknown"
@@ -89,7 +112,7 @@ def is_secure_request(req, cfg: Config) -> bool:
 
 
 def cookie_path(req, cfg: Config) -> str:
-    root = (req.script_root or cfg.base_url or "").rstrip("/")
+    root = (req.script_root or "").rstrip("/")
     return root if root else "/"
 
 
@@ -130,7 +153,7 @@ def resolve_origin(req, cfg: Config) -> str:
 def safe_next_url(next_val: Optional[str], root: str) -> str:
     """Allow only same-origin relative paths under the app root (never open redirects)."""
     fallback = root or "/"
-    if not next_val:
+    if not next_val or not isinstance(next_val, str):
         return fallback
     candidate = next_val.strip()
     if not candidate or "\r" in candidate or "\n" in candidate or "\\" in candidate:
@@ -232,8 +255,23 @@ def verify_password(cfg: Config, username: str, password: str) -> bool:
         return False
     user_ok = hmac.compare_digest(username or "", cfg.username)
     # Always run check_password_hash so username mismatch has the same timing.
-    pass_ok = check_password_hash(cfg.password_hash, password or "")
+    # Bound concurrent scrypt calls to cap RAM under parallel login floods.
+    with _PASSWORD_SEM:
+        pass_ok = check_password_hash(cfg.password_hash, password or "")
     return user_ok and pass_ok
+
+
+def sync_credentials_fingerprint(cfg: Config, store: Store) -> None:
+    """Revoke persistent device sessions if username or password_hash changed."""
+    if not cfg.auth_enabled or store is None:
+        return
+    fp = hashlib.sha256(f"{cfg.username}:{cfg.password_hash}".encode("utf-8")).hexdigest()
+    prev = store.setting("auth_fingerprint")
+    if prev and prev != fp:
+        store.delete_all_devices()
+        log.info("Credentials changed; revoked existing device sessions")
+    if prev != fp:
+        store.save_setting("auth_fingerprint", fp)
 
 
 class LoginRateLimiter:
@@ -271,10 +309,16 @@ class LoginRateLimiter:
         with self._lock:
             if len(self._entries) > 4096:
                 self._entries = {k: v for k, v in self._entries.items() if v[1] > now}
+                if len(self._entries) > 4096:
+                    drop_count = len(self._entries) - 4096
+                    oldest = sorted(self._entries.items(), key=lambda item: item[1][1])[:drop_count]
+                    for k, _v in oldest:
+                        self._entries.pop(k, None)
             fails, _until = self._entries.get(ip, (0, 0.0))
             fails += 1
             if fails > self._free:
-                delay = min(self._max, self._base * (2 ** (fails - self._free - 1)))
+                exp = min(fails - self._free - 1, 20)
+                delay = min(self._max, self._base * (2 ** exp))
                 self._entries[ip] = (fails, now + delay)
                 return int(delay)
             self._entries[ip] = (fails, 0.0)
@@ -285,13 +329,51 @@ class LoginRateLimiter:
             self._entries.pop(ip, None)
 
 
+def _store_challenge(challenge_b64: str, rp_id: str, origin: str, kind: str) -> str:
+    now = time.time()
+    token = secrets.token_urlsafe(24)
+    with _CHALLENGE_LOCK:
+        if len(_CHALLENGES) >= _CHALLENGE_CAP:
+            expired = [k for k, v in _CHALLENGES.items() if v["exp"] < now]
+            for k in expired:
+                _CHALLENGES.pop(k, None)
+            if len(_CHALLENGES) >= _CHALLENGE_CAP:
+                oldest = sorted(_CHALLENGES.items(), key=lambda item: item[1]["exp"])[:len(_CHALLENGES) - _CHALLENGE_CAP + 1]
+                for k, _v in oldest:
+                    _CHALLENGES.pop(k, None)
+        _CHALLENGES[token] = {
+            "c": challenge_b64,
+            "rp_id": rp_id,
+            "origin": origin,
+            "kind": kind,
+            "exp": now + CHALLENGE_TTL,
+        }
+    return token
+
+
+def _pop_challenge(token: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
+    if not token or not isinstance(token, str):
+        return None
+    now = time.time()
+    with _CHALLENGE_LOCK:
+        saved = _CHALLENGES.pop(token, None)
+    if not saved or saved.get("kind") != kind or float(saved.get("exp") or 0) < now:
+        return None
+    return saved
+
+
 def is_public_request(req) -> bool:
     ep = req.endpoint
     if ep in PUBLIC_ENDPOINTS:
         return True
     if ep == "static":
-        filename = str((req.view_args or {}).get("filename", ""))
-        if filename.startswith("preview/icons/") or filename in PUBLIC_STATIC_FILES:
+        raw = str((req.view_args or {}).get("filename", ""))
+        if not raw or "\\" in raw or raw.startswith("/"):
+            return False
+        norm = posixpath.normpath(raw)
+        if norm == ".." or norm.startswith("../") or "/../" in norm:
+            return False
+        if norm.startswith("preview/icons/") or norm in PUBLIC_STATIC_FILES:
             return True
     return False
 
@@ -301,6 +383,7 @@ def authenticate_request(
     cfg: Config,
     store: Store,
     now: Optional[int] = None,
+    rate_limiter: Optional[LoginRateLimiter] = None,
 ) -> Optional[str]:
     """Return auth method ('cookie' or 'basic') if authenticated, else None.
 
@@ -311,27 +394,38 @@ def authenticate_request(
     if raw_cookie:
         device = store.get_device_by_token_hash(hash_token(raw_cookie))
         if device is not None:
-            g.device = device
-            g.auth_user = cfg.username
-            g.auth_method = "cookie"
-            if ts - int(device["last_seen_at"]) >= COOKIE_REFRESH_INTERVAL:
-                store.touch_device(device["id"], client_ip(req), now=ts)
-                device["last_seen_at"] = ts
-                g.refresh_device_cookie = raw_cookie
-            return "cookie"
-        g.clear_device_cookie = True
+            if ts - int(device["last_seen_at"]) > COOKIE_MAX_AGE:
+                store.delete_device(device["id"])
+                g.clear_device_cookie = True
+            else:
+                g.device = device
+                g.auth_user = cfg.username
+                g.auth_method = "cookie"
+                if ts - int(device["last_seen_at"]) >= COOKIE_REFRESH_INTERVAL:
+                    store.touch_device(device["id"], client_ip(req), now=ts)
+                    device["last_seen_at"] = ts
+                    g.refresh_device_cookie = raw_cookie
+                return "cookie"
+        else:
+            g.clear_device_cookie = True
 
     auth = req.authorization
-    if (
-        auth
-        and auth.username is not None
-        and auth.password is not None
-        and verify_password(cfg, auth.username, auth.password)
-    ):
-        g.device = None
-        g.auth_user = auth.username
-        g.auth_method = "basic"
-        return "basic"
+    if auth and auth.username is not None and auth.password is not None:
+        ip = client_ip(req)
+        if rate_limiter is not None:
+            wait = rate_limiter.check(ip)
+            if wait > 0:
+                g.auth_rate_limited = wait
+                return None
+        if verify_password(cfg, auth.username, auth.password):
+            if rate_limiter is not None:
+                rate_limiter.reset(ip)
+            g.device = None
+            g.auth_user = auth.username
+            g.auth_method = "basic"
+            return "basic"
+        if rate_limiter is not None:
+            rate_limiter.record_failure(ip)
 
     return None
 
@@ -346,6 +440,15 @@ def _is_api_or_asset_path(path: str) -> bool:
 
 
 def unauthenticated_response(req, cfg: Config) -> Response:
+    wait = int(getattr(g, "auth_rate_limited", 0) or 0)
+    if wait > 0:
+        resp = jsonify({
+            "error": f"Too many failed attempts. Try again in {wait}s.",
+            "retry_after": wait,
+        })
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(wait)
+        return resp
     if _is_api_or_asset_path(req.path):
         resp = jsonify({"error": "Authentication required"})
         resp.status_code = 401
@@ -380,10 +483,15 @@ def _csrf_token() -> str:
     return token
 
 
+def _json_dict() -> Dict[str, Any]:
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
+
+
 def _check_csrf() -> bool:
     sent = request.headers.get("X-CSRF-Token") or ""
     if not sent and request.is_json:
-        sent = str((request.get_json(silent=True) or {}).get("csrf") or "")
+        sent = str(_json_dict().get("csrf") or "")
     if not sent:
         sent = str(request.form.get("csrf") or "")
     expected = session.get("csrf") or ""
@@ -503,7 +611,7 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
             resp.headers["Retry-After"] = str(wait)
             return resp
 
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         username = str(body.get("username") or "")
         password = str(body.get("password") or "")
         if not verify_password(cfg, username, password):
@@ -517,7 +625,8 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
         raw_token, _device = _issue_device_session(store, request, cfg)
         csrf = _rotate_csrf()
         root = app_root(request, cfg)
-        next_target = safe_next_url(body.get("next"), root)
+        raw_next = body.get("next")
+        next_target = safe_next_url(raw_next if isinstance(raw_next, str) else None, root)
         resp = jsonify({
             "ok": True,
             "next": next_target,
@@ -532,59 +641,77 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
         if not cfg.auth_enabled:
             return jsonify({"error": "Sign-in is not configured."}), 400
         rp_id = resolve_rp_id(request, cfg)
+        origin = resolve_origin(request, cfg)
         options = webauthn.generate_authentication_options(
             rp_id=rp_id,
             user_verification=UserVerificationRequirement.REQUIRED,
         )
-        session["webauthn_auth_challenge"] = {
-            "c": bytes_to_base64url(options.challenge),
-            "exp": time.time() + CHALLENGE_TTL,
-        }
+        token = _store_challenge(bytes_to_base64url(options.challenge), rp_id, origin, "login")
+        session["webauthn_auth_challenge_id"] = token
         return Response(webauthn.options_to_json(options), mimetype="application/json")
 
     @app.route("/api/auth/passkey/login/verify", methods=["POST"])
     def api_auth_passkey_login_verify():
         if not cfg.auth_enabled:
             return jsonify({"ok": False, "error": "Sign-in is not configured."}), 400
-        saved = session.pop("webauthn_auth_challenge", None)
-        if not isinstance(saved, dict) or not saved.get("c") or float(saved.get("exp") or 0) < time.time():
+        ip = client_ip(request)
+        wait = rate_limiter.check(ip)
+        if wait > 0:
+            resp = jsonify({
+                "ok": False,
+                "error": f"Too many failed attempts. Try again in {wait}s.",
+                "retry_after": wait,
+            })
+            resp.status_code = 429
+            resp.headers["Retry-After"] = str(wait)
+            return resp
+
+        saved = _pop_challenge(session.pop("webauthn_auth_challenge_id", None), "login")
+        if saved is None:
             return jsonify({"ok": False, "error": "Sign-in challenge expired. Please try again."}), 400
 
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         cred = body.get("credential")
         if not isinstance(cred, dict):
+            rate_limiter.record_failure(ip)
             return jsonify({"ok": False, "error": "Missing passkey credential."}), 400
 
         raw_id_b64 = cred.get("rawId") or cred.get("id") or ""
         try:
             raw_id = base64url_to_bytes(str(raw_id_b64))
         except Exception:
+            rate_limiter.record_failure(ip)
             return jsonify({"ok": False, "error": "Invalid passkey identifier."}), 400
 
-        passkey = store.get_passkey_by_credential_id(raw_id)
-        if passkey is None:
-            return jsonify({"ok": False, "error": "Passkey not recognised."}), 401
+        with _PASSKEY_LOCK:
+            passkey = store.get_passkey_by_credential_id(raw_id)
+            if passkey is None:
+                rate_limiter.record_failure(ip)
+                return jsonify({"ok": False, "error": "Passkey not recognised."}), 401
 
-        try:
-            verified = webauthn.verify_authentication_response(
-                credential=cred,
-                expected_challenge=base64url_to_bytes(saved["c"]),
-                expected_rp_id=resolve_rp_id(request, cfg),
-                expected_origin=resolve_origin(request, cfg),
-                credential_public_key=passkey["public_key"],
-                credential_current_sign_count=passkey["sign_count"],
-                require_user_verification=True,
-            )
-        except (WebAuthnException, ValueError, KeyError) as exc:
-            log.warning("Passkey authentication failed: %s", exc)
-            return jsonify({"ok": False, "error": "Passkey verification failed."}), 401
+            try:
+                verified = webauthn.verify_authentication_response(
+                    credential=cred,
+                    expected_challenge=base64url_to_bytes(saved["c"]),
+                    expected_rp_id=saved["rp_id"],
+                    expected_origin=saved["origin"],
+                    credential_public_key=passkey["public_key"],
+                    credential_current_sign_count=passkey["sign_count"],
+                    require_user_verification=True,
+                )
+            except (WebAuthnException, ValueError, KeyError, TypeError) as exc:
+                log.warning("Passkey authentication failed: %s", exc)
+                rate_limiter.record_failure(ip)
+                return jsonify({"ok": False, "error": "Passkey verification failed."}), 401
 
-        store.update_passkey_usage(passkey["credential_id"], verified.new_sign_count)
-        rate_limiter.reset(client_ip(request))
+            store.update_passkey_usage(passkey["credential_id"], verified.new_sign_count)
+
+        rate_limiter.reset(ip)
         raw_token, _device = _issue_device_session(store, request, cfg)
         _rotate_csrf()
         root = app_root(request, cfg)
-        next_target = safe_next_url(body.get("next"), root)
+        raw_next = body.get("next")
+        next_target = safe_next_url(raw_next if isinstance(raw_next, str) else None, root)
         resp = jsonify({"ok": True, "next": next_target})
         set_device_cookie(resp, raw_token, request, cfg)
         return resp
@@ -596,6 +723,7 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
         if not cfg.auth_enabled:
             return jsonify({"error": "Set a password in config.ini before adding passkeys."}), 400
         rp_id = resolve_rp_id(request, cfg)
+        origin = resolve_origin(request, cfg)
         existing = [
             PublicKeyCredentialDescriptor(id=row["credential_id"])
             for row in store.list_passkeys()
@@ -612,10 +740,8 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
             ),
             exclude_credentials=existing,
         )
-        session["webauthn_reg_challenge"] = {
-            "c": bytes_to_base64url(options.challenge),
-            "exp": time.time() + CHALLENGE_TTL,
-        }
+        token = _store_challenge(bytes_to_base64url(options.challenge), rp_id, origin, "register")
+        session["webauthn_reg_challenge_id"] = token
         return Response(webauthn.options_to_json(options), mimetype="application/json")
 
     @app.route("/api/auth/passkey/register/verify", methods=["POST"])
@@ -624,11 +750,11 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
             abort(400)
         if not cfg.auth_enabled:
             return jsonify({"ok": False, "error": "Set a password in config.ini before adding passkeys."}), 400
-        saved = session.pop("webauthn_reg_challenge", None)
-        if not isinstance(saved, dict) or not saved.get("c") or float(saved.get("exp") or 0) < time.time():
+        saved = _pop_challenge(session.pop("webauthn_reg_challenge_id", None), "register")
+        if saved is None:
             return jsonify({"ok": False, "error": "Registration challenge expired. Please try again."}), 400
 
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         cred = body.get("credential")
         if not isinstance(cred, dict):
             return jsonify({"ok": False, "error": "Missing passkey credential."}), 400
@@ -637,12 +763,12 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
             verified = webauthn.verify_registration_response(
                 credential=cred,
                 expected_challenge=base64url_to_bytes(saved["c"]),
-                expected_rp_id=resolve_rp_id(request, cfg),
-                expected_origin=resolve_origin(request, cfg),
+                expected_rp_id=saved["rp_id"],
+                expected_origin=saved["origin"],
                 require_user_presence=True,
                 require_user_verification=True,
             )
-        except (WebAuthnException, ValueError, KeyError) as exc:
+        except (WebAuthnException, ValueError, KeyError, TypeError) as exc:
             log.warning("Passkey registration failed: %s", exc)
             return jsonify({"ok": False, "error": "Could not verify that passkey."}), 400
 
@@ -653,13 +779,16 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
         transports = resp_obj.get("transports") if isinstance(resp_obj.get("transports"), list) else []
         ua = request.headers.get("User-Agent") or ""
         name = str(body.get("name") or "").strip()[:60] or passkey_default_name(ua)
-        row = store.add_passkey(
-            credential_id=verified.credential_id,
-            public_key=verified.credential_public_key,
-            sign_count=verified.sign_count,
-            transports=transports,
-            name=name,
-        )
+        try:
+            row = store.add_passkey(
+                credential_id=verified.credential_id,
+                public_key=verified.credential_public_key,
+                sign_count=verified.sign_count,
+                transports=transports,
+                name=name,
+            )
+        except sqlite3.IntegrityError:
+            return jsonify({"ok": False, "error": "That passkey is already registered."}), 409
         return jsonify({
             "ok": True,
             "passkey": {
@@ -704,7 +833,7 @@ def register_auth_routes(app, cfg: Config, store: Store, rate_limiter: LoginRate
             if not store.delete_passkey(passkey_id):
                 return jsonify({"ok": False, "error": "Passkey not found."}), 404
             return jsonify({"ok": True, "passkeys": public_passkeys(store)})
-        body = request.get_json(silent=True) or {}
+        body = _json_dict()
         name = str(body.get("name") or "").strip()[:60]
         if not name:
             return jsonify({"ok": False, "error": "Name cannot be empty."}), 400

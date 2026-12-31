@@ -1,0 +1,452 @@
+"""Red-team regression tests covering security, integrity, logic, and concurrency fixes."""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from werkzeug.security import generate_password_hash
+
+from headroom import (
+    auth as auth_mod,
+    categories,
+    config as cfg_mod,
+    fixes,
+    library,
+    localdb,
+    push,
+    redact,
+    removal,
+    replace,
+    space,
+    tvfiles,
+)
+from headroom.app import create_app
+from headroom.config import Config
+from headroom.monitor import Monitor
+from headroom.preview import model
+from headroom.storage import Store
+
+
+def _make_app(tmp_path, *, auth=False, live=False, **overrides):
+    kwargs = {
+        "data_dir": str(tmp_path / "data"),
+        "base_url": "/headroom",
+        "scan_enabled": False,
+        "library_source": "live" if live else "fixture",
+    }
+    if auth:
+        kwargs["username"] = "admin"
+        kwargs["password_hash"] = generate_password_hash("StrongPass!1")
+    kwargs.update(overrides)
+    cfg = Config(**kwargs)
+    store = Store(cfg.db_path)
+    mon = Monitor(cfg, store)
+    app = create_app(cfg, store, mon)
+    return app, cfg, store, mon
+
+
+def test_static_path_traversal_blocked_on_public_gate(tmp_path):
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    assert client.get("/headroom/static/preview/preview.css").status_code == 200
+    assert client.get("/headroom/static/app.js").status_code == 401
+    with app.test_request_context("/static/preview/icons/../../app.js"):
+        assert auth_mod.is_public_request(
+            SimpleNamespace(endpoint="static", view_args={"filename": "preview/icons/../../app.js"})
+        ) is False
+        assert auth_mod.is_public_request(
+            SimpleNamespace(endpoint="static", view_args={"filename": "../app.js"})
+        ) is False
+        assert auth_mod.is_public_request(
+            SimpleNamespace(endpoint="static", view_args={"filename": "preview\\icons\\x.png"})
+        ) is False
+
+
+def test_open_redirect_blocked_on_preview_redirect_and_safe_next(tmp_path):
+    from urllib.parse import urlparse
+
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=False)
+    client = app.test_client()
+    for path in (
+        "/headroom/preview//evil.example",
+        "/headroom/preview/%2Fevil.example",
+        "/headroom/preview/%5Cevil.example",
+    ):
+        resp = client.get(path, follow_redirects=False)
+        assert resp.status_code in (302, 308)
+        loc = resp.headers.get("Location") or ""
+        parsed = urlparse(loc)
+        assert parsed.netloc in ("", "localhost")
+        assert not loc.startswith("//")
+        if "%5C" in path:
+            assert "evil.example" not in loc
+        if resp.status_code == 308:
+            hop = client.get(parsed.path, follow_redirects=False)
+            assert hop.status_code == 302
+            loc2 = hop.headers.get("Location") or ""
+            parsed2 = urlparse(loc2)
+            assert parsed2.netloc in ("", "localhost")
+            assert not loc2.startswith("//")
+    assert auth_mod.safe_next_url("//evil.example/x", "/headroom/") == "/headroom/"
+    assert auth_mod.safe_next_url("/\\evil.example", "/headroom/") == "/headroom/"
+    assert auth_mod.safe_next_url("https://evil.example", "/headroom/") == "/headroom/"
+    assert auth_mod.safe_next_url("/other/path", "/headroom/") == "/headroom/"
+    assert auth_mod.safe_next_url("/headroom/reclaim?a=1", "/headroom/") == "/headroom/reclaim?a=1"
+
+
+def test_xff_spoofing_ignored_and_rightmost_trusted_used(tmp_path):
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=True)
+    with app.test_request_context(
+        "/",
+        environ_base={"REMOTE_ADDR": "198.51.100.5"},
+        headers={"X-Forwarded-For": "1.2.3.4"},
+    ):
+        from flask import request
+        assert auth_mod.client_ip(request) == "198.51.100.5"
+
+    with app.test_request_context(
+        "/",
+        environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.42"},
+    ):
+        from flask import request
+        assert auth_mod.client_ip(request) == "203.0.113.42"
+
+
+def test_basic_auth_rate_limited(tmp_path):
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    import base64
+    bad_hdr = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode("ascii")}
+    for _ in range(4):
+        resp = client.get("/headroom/api/status", headers=bad_hdr)
+        assert resp.status_code == 401
+    blocked = client.get("/headroom/api/status", headers=bad_hdr)
+    assert blocked.status_code == 429
+    assert int(blocked.headers.get("Retry-After") or "0") > 0
+
+
+def test_webauthn_challenge_single_use_and_origin_bound():
+    tok = auth_mod._store_challenge("abc123", "example.com", "https://example.com", "login")
+    assert auth_mod._pop_challenge(tok, "register") is None
+    tok2 = auth_mod._store_challenge("xyz789", "example.com", "https://example.com", "login")
+    saved = auth_mod._pop_challenge(tok2, "login")
+    assert saved is not None
+    assert saved["rp_id"] == "example.com"
+    assert saved["origin"] == "https://example.com"
+    assert auth_mod._pop_challenge(tok2, "login") is None
+
+
+def test_push_validate_endpoint_blocks_ssrf():
+    for bad in (
+        "http://push.example/sub",
+        "https://localhost/sub",
+        "https://127.0.0.1/sub",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/sub",
+        "https://[::1]/sub",
+        "https://foo.local/sub",
+        "https://svc.internal/sub",
+        "",
+    ):
+        err = push.validate_endpoint(bad)
+        assert isinstance(err, str) and err, f"expected blocked: {bad}"
+    assert push.validate_endpoint("https://push.example/sub") is None
+
+
+def test_log_redaction_masks_secrets(tmp_path):
+    secret = "super-secret-token-xyz-999"
+    vapid_pem = "VAPID-PRIVATE-KEY-MATERIAL-123"
+    sess_key = "session-key-material-456"
+    redact.install([secret, vapid_pem, sess_key])
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, f"leak {secret} {vapid_pem} {sess_key}", (), None)
+    flt = redact.RedactingFilter([secret, vapid_pem, sess_key])
+    assert flt.filter(record) is True
+    msg = record.getMessage()
+    assert secret not in msg
+    assert vapid_pem not in msg
+    assert sess_key not in msg
+
+
+def test_config_preserves_hash_and_semicolon_in_secrets(tmp_path):
+    ini = tmp_path / "config.ini"
+    ini.write_text(
+        "[auth]\n"
+        "username = admin\n"
+        "password_hash = scrypt:32768:8:1$salt$hashvalue\n"
+        "[radarr]\n"
+        "url = http://127.0.0.1:7878\n"
+        "api_key = abc#def;ghi\n"
+        "[library]\n"
+        "webhook_token = tok#123;456\n",
+        encoding="utf-8",
+    )
+    cfg = cfg_mod.load_config(str(ini))
+    assert cfg.radarr_api_key == "abc#def;ghi"
+    assert cfg.library_webhook_token == "tok#123;456"
+    assert cfg.password_hash == "scrypt:32768:8:1$salt$hashvalue"
+
+
+def test_delete_partials_fails_closed_when_transmission_unreachable(tmp_path):
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        library_source="live",
+        tr_enabled=True,
+        tr_url="http://127.0.0.1:9091",
+    )
+    store = Store(cfg.db_path)
+    p = tmp_path / "downloads" / "movie.mkv.part"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"part")
+    fake_plan = {"items": [{"id": "partial-1", "path": str(p), "bytes": 4}], "bytes": 4, "count": 1}
+    from headroom import transmission
+    with patch("headroom.removal.plan_partials", return_value=fake_plan), \
+            patch("headroom.removal.library._torrent_client", return_value=object()), \
+            patch("headroom.removal.transmission.list_torrents", side_effect=transmission.TransmissionError("down")):
+        with pytest.raises(removal.RemovalError) as exc_info:
+            removal.delete_partials(cfg, ["partial-1"], store)
+    assert exc_info.value.status == 503
+
+
+def test_space_paths_under_boundary_safety():
+    assert space.paths_under(["/a/b/file.mkv"], ["/a/b"]) is True
+    assert space.paths_under(["/a/bar/file.mkv"], ["/a/b"]) is False
+    assert space.paths_under(["/a/b"], ["/a/b"]) is True
+    assert space.paths_under(["/a/b/../bar/x.mkv"], ["/a/b"]) is False
+
+
+def test_tvfiles_edge_cases(tmp_path):
+    root = tmp_path / "tv"
+    show_dir = root / "Sample Show"
+    (show_dir / "Season 00").mkdir(parents=True)
+    (show_dir / "Season 01").mkdir(parents=True)
+    empty_dir = root / "Empty Show"
+    empty_dir.mkdir(parents=True)
+    ep1 = show_dir / "Season 01" / "Sample.Show.S01E01.mkv"
+    ep1.write_bytes(b"a" * 2048)
+    hl = show_dir / "Season 01" / "Sample.Show.S01E01.hardlink.mkv"
+    os.link(ep1, hl)
+    sp = show_dir / "Season 00" / "Sample.Show.S00E01.mkv"
+    sp.write_bytes(b"b" * 1024)
+
+    res = tvfiles.walk([str(root)], [], [])
+    shows = res.get("shows") or []
+    assert len(shows) == 1
+    s0_bytes, s0_count = tvfiles.season_bytes(shows[0], 0)
+    assert s0_bytes == 1024 and s0_count == 1
+    s1_bytes, s1_count = tvfiles.season_bytes(shows[0], 1)
+    assert s1_bytes >= 2048 and s1_count == 2
+
+
+def test_localdb_roll_watch_handles_list_accounts():
+    items = {
+        "1": {
+            "rating_key": "1",
+            "metadata_type": 2,
+            "watch": {
+                "view_count": 1,
+                "view_rows": 1,
+                "last_viewed_at": 1000,
+                "accounts": [{"name": "Alice", "view_count": 1, "last_viewed_at": 1000}],
+            },
+        },
+        "2": {
+            "rating_key": "2",
+            "parent_id": "1",
+            "metadata_type": 4,
+            "watch": {
+                "view_count": 2,
+                "view_rows": 2,
+                "last_viewed_at": 2000,
+                "accounts": [
+                    {"name": "Alice", "view_count": 1, "last_viewed_at": 2000},
+                    {"name": "Bob", "view_count": 1, "last_viewed_at": 1500},
+                ],
+            },
+        },
+    }
+    localdb._roll_watch(items)
+    accounts = items["1"]["watch"]["accounts"]
+    assert isinstance(accounts, list)
+    by_name = {row["name"]: row for row in accounts}
+    assert set(by_name) == {"Alice", "Bob"}
+    assert by_name["Alice"]["last_viewed_at"] == 2000
+
+
+def test_categories_from_quota_clamps_non_negative():
+    source = {
+        "movies_bytes": 600,
+        "tv_bytes": 600,
+        "music_bytes": -100,
+        "downloads_bytes": 200,
+        "other_only_bytes": 100,
+        "junk_bytes": 50,
+    }
+    split = categories.from_quota(source, [], used=1000)
+    assert all(v >= 0 for v in split.values())
+
+
+def test_model_resolution_label_parse_ts_plan_args_and_balance_chart():
+    assert model.resolution_label("1080p x264") == "1080p"
+    assert model.resolution_label("4K HDR") == "2160p"
+    assert model.resolution_label("UHD Remux") == "2160p"
+    assert model.resolution_label("720p") == "720p"
+
+    assert model.parse_ts("not-a-timestamp") is None
+    assert model.parse_ts(float("nan")) is None
+    assert model.parse_ts(float("inf")) is None
+    assert model.parse_ts(True) is None
+
+    for bad in ("nan", "inf", "-inf", "0", "-5", "abc"):
+        _t, _ex, _k, err = model.parse_plan_args(bad, None)
+        assert err is not None, f"expected error for {bad}"
+
+    original = {
+        "key": "root",
+        "name": "Used",
+        "bytes": 1000,
+        "children": [
+            {"key": "movies", "name": "Movies", "bytes": 400},
+            {"key": "tv", "name": "TV", "bytes": 300},
+        ],
+    }
+    once = model.balance_chart(original)
+    twice = model.balance_chart(once)
+    assert len(original["children"]) == 2
+    assert sum(c["bytes"] for c in once["children"]) == 1000
+    assert sum(c["bytes"] for c in twice["children"]) == 1000
+    assert len(once["children"]) == len(twice["children"]) == 3
+
+
+def test_extra_path_does_not_skip_trailer_park_boys():
+    assert library._is_extra_path("/movies/Trailer Park Boys (2001)/Trailer Park Boys (2001).mkv") is False
+    assert library._is_extra_path("/movies/Foo (2020)/Foo-trailer.mkv") is True
+    assert library._is_extra_path("/movies/Foo (2020)/Sample/abc.mkv") is True
+    assert library._is_extra_path("/movies/Foo (2020)/sample.mkv") is True
+
+
+def test_view_cache_not_mutated_across_requests(tmp_path):
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=False)
+    client = app.test_client()
+    assert client.get("/headroom/").status_code == 200
+    assert client.get("/headroom/reclaim").status_code == 200
+    assert client.get("/headroom/api/plan?target_gb=100").status_code == 200
+    assert client.get("/headroom/").status_code == 200
+
+
+def test_malformed_non_dict_json_returns_400_never_500(tmp_path):
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    login = client.post(
+        "/headroom/api/auth/login",
+        json={"username": "admin", "password": "StrongPass!1"},
+    )
+    assert login.status_code == 200
+    csrf = login.get_json()["csrf"]
+    headers = {"X-CSRF-Token": csrf, "Content-Type": "application/json"}
+
+    for payload in ("[]", '"hello"', "123"):
+        for path in (
+            "/headroom/api/auth/login",
+            "/headroom/api/push/subscribe",
+            "/headroom/api/push/unsubscribe",
+            "/headroom/api/push/prefs",
+            "/headroom/api/keep",
+            "/headroom/api/unkeep",
+            "/headroom/api/fixes/plan",
+            "/headroom/api/fixes/run",
+            "/headroom/api/fixes/match",
+            "/headroom/api/fixes/ignore",
+            "/headroom/api/remove/plan",
+            "/headroom/api/remove",
+        ):
+            resp = client.post(path, data=payload, headers=headers)
+            assert resp.status_code in (400, 401, 403), (path, payload, resp.status_code)
+
+
+def test_live_fixes_run_requires_password_and_candidates_is_read_only(tmp_path):
+    app_live, _cfg_live, _store_live, _mon_live = _make_app(tmp_path / "live", auth=False, live=True)
+    cl_live = app_live.test_client()
+    cl_live.get("/headroom/")
+    with cl_live.session_transaction() as sess:
+        sess["csrf"] = "tok-live"
+    resp = cl_live.post(
+        "/headroom/api/fixes/run",
+        json={"ids": ["x"]},
+        headers={"X-CSRF-Token": "tok-live"},
+    )
+    assert resp.status_code == 403
+
+    fixes.reset_fixture_state()
+    try:
+        app_fix, _cfg_fix, _store_fix, _mon_fix = _make_app(tmp_path / "fix", auth=False, live=False)
+        cl_fix = app_fix.test_client()
+        before = dict(fixes._FIXTURE_MATCHES)
+        found = fixes.fixture_fixes()
+        first_id = None
+        for grp in found.get("groups") or []:
+            if grp.get("items"):
+                first_id = grp["items"][0]["id"]
+                break
+        assert first_id
+        cand = cl_fix.get(f"/headroom/api/fixes/candidates?id={first_id}")
+        assert cand.status_code == 200
+        assert cand.get_json().get("auto_applied") is False
+        assert dict(fixes._FIXTURE_MATCHES) == before
+    finally:
+        fixes.reset_fixture_state()
+
+
+def test_concurrent_store_wal_writes(tmp_path):
+    store = Store(str(tmp_path / "data" / "headroom.db"))
+    errors = []
+
+    def worker(idx: int):
+        try:
+            for i in range(25):
+                store.save_setting(f"k-{idx}-{i}", {"v": i})
+                store.setting(f"k-{idx}-{i}")
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors
+    store.close()
+
+
+def test_concurrent_advance_swap_and_fixes_job_exception_recovery(tmp_path):
+    cfg = Config(data_dir=str(tmp_path / "data"), library_source="fixture")
+    store = Store(cfg.db_path)
+    store.save_replace_job("movie-103", {"state": "queued"})
+    results = []
+    barrier = threading.Barrier(2)
+
+    def run_swap():
+        barrier.wait()
+        results.append(replace.advance_swap(cfg, store, "movie-103"))
+
+    t1 = threading.Thread(target=run_swap)
+    t2 = threading.Thread(target=run_swap)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert True in results
+
+    with patch("headroom.fixes.apply_fix", side_effect=RuntimeError("boom")):
+        fixes._run_job(cfg, store, [{"id": "fix-1", "title": "Bad Fix"}], fixture=False)
+    status = fixes.job_status()
+    assert status["running"] is False
+    assert status["results"][0]["status"] == "Failed"
+    assert "boom" in status["results"][0]["detail"]
+    store.close()

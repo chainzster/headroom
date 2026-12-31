@@ -64,11 +64,13 @@ self.addEventListener("fetch", function (event) {
     var contentType = (response && response.headers && response.headers.get("content-type")) || "";
     if (response && response.ok && !response.redirected && contentType.indexOf("text/html") === -1) {
       var copy = response.clone();
-      caches.open(CACHE).then(function (cache) { cache.put(request, copy); });
+      event.waitUntil(caches.open(CACHE).then(function (cache) { return cache.put(request, copy); }));
     }
     return response;
   }).catch(function () {
-    return caches.match(request, { ignoreSearch: true });
+    return caches.match(request, { ignoreSearch: true }).then(function (hit) {
+      return hit || new Response("Offline", { status: 503, statusText: "Offline" });
+    });
   }));
 });
 
@@ -88,12 +90,22 @@ self.addEventListener("push", function (event) {
 self.addEventListener("notificationclick", function (event) {
   event.notification.close();
   var target = (event.notification.data && event.notification.data.url) || self.registration.scope;
-  var absolute = new URL(target, self.registration.scope).href;
+  var absolute;
+  try {
+    var parsed = new URL(target, self.registration.scope);
+    absolute = parsed.origin === self.location.origin ? parsed.href : self.registration.scope;
+  } catch (err) {
+    absolute = self.registration.scope;
+  }
   event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(function (windows) {
     for (var i = 0; i < windows.length; i++) {
       var client = windows[i];
       if (client.url.indexOf(self.registration.scope) === 0 && "focus" in client) {
-        if ("navigate" in client) client.navigate(absolute);
+        if ("navigate" in client) {
+          return client.navigate(absolute).then(function (navigated) {
+            return (navigated || client).focus();
+          });
+        }
         return client.focus();
       }
     }

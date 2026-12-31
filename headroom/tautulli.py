@@ -5,6 +5,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
+from .redact import scrub
 from .servarr import ServiceError, request_bytes, request_json
 
 PAGE = 500
@@ -26,8 +27,15 @@ class Tautulli:
                                secrets=(self.api_key,))
         response = (payload or {}).get("response") or {}
         if response.get("result") != "success":
-            message = response.get("message") or "Tautulli request failed"
-            raise ServiceError("Tautulli", "Tautulli: %s" % message, status=400)
+            message = scrub(str(response.get("message") or "Tautulli request failed"), (self.api_key,))
+            low = message.lower()
+            if any(tok in low for tok in ("apikey", "api key", "invalid api", "unauthorized", "authentication")):
+                status = 401
+            elif any(tok in low for tok in ("unreachable", "connection", "timeout", "unable to connect")):
+                status = 502
+            else:
+                status = 400
+            raise ServiceError("Tautulli", "Tautulli: %s" % message, status=status)
         return response.get("data")
 
     def libraries(self) -> List[Dict]:

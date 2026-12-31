@@ -62,6 +62,8 @@
       data-plan="{{ url_for('preview.api_plan') }}" data-keep-url="{{ url_for('preview.api_keep') }}" data-history-url="{{ url_for('preview.api_item_history') }}"
       data-entries-url="{{ url_for('preview.api_reclaim_entries') }}"
       data-detail-base="{{ url_for('preview.api_item_detail') }}"
+      data-remove-plan-url="{{ url_for('preview.api_remove_plan') }}"
+      data-remove-url="{{ url_for('preview.api_remove') }}"
       data-entry-total="{{ entry_total }}">
     {% for e in entries %}{% if e.kind == 'season' %}{{ season_row(e) }}{% else %}{{ entry_row(e) }}{% endif %}{% endfor %}
     {% for e in fold_entries %}{{ entry_row(e) }}{% endfor %}

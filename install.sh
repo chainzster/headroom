@@ -40,7 +40,7 @@ say "Creating virtualenv in $APP_DIR/.venv"
 "$APP_DIR/.venv/bin/python" -m pip install --quiet -r "$APP_DIR/requirements.txt"
 
 mkdir -p "$CONF_DIR" "$DATA_DIR" "$UNIT_DIR"
-chmod 700 "$CONF_DIR"
+chmod 700 "$CONF_DIR" "$DATA_DIR"
 
 if [ -f "$CONF" ]; then
   say "Keeping existing config: $CONF"
@@ -49,15 +49,28 @@ else
     read -r -p "Port assigned to your Ultra.cc account: " PORT
   fi
   case "$PORT" in (''|*[!0-9]*) echo "Invalid port: '$PORT'" >&2; exit 1;; esac
-  sed -e "s|^port = .*|port = $PORT|" -e "s|^base_url = .*|base_url = $BASE_URL|" \
-      "$APP_DIR/config.example.ini" > "$CONF"
+  "$APP_DIR/.venv/bin/python" - "$APP_DIR/config.example.ini" "$CONF" "$PORT" "$BASE_URL" <<'PY'
+import re, sys
+src, dst, port, base_url = sys.argv[1:]
+text = open(src, encoding="utf-8").read()
+text = re.sub(r"^port = .*", lambda _: "port = " + port, text, flags=re.M)
+text = re.sub(r"^base_url = .*", lambda _: "base_url = " + base_url, text, flags=re.M)
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
   say "Created config: $CONF (port $PORT, base_url $BASE_URL)"
 fi
 # The config can hold a Transmission password: readable by you only.
 chmod 600 "$CONF"
 
 # The unit assumes the app lives in ~/headroom; adjust if cloned elsewhere.
-sed "s|%h/headroom|$APP_DIR|g" "$APP_DIR/deploy/headroom.service" > "$UNIT_DIR/headroom.service"
+"$APP_DIR/.venv/bin/python" - "$APP_DIR/deploy/headroom.service" "$UNIT_DIR/headroom.service" "$APP_DIR" <<'PY'
+import sys
+src, dst, app_dir = sys.argv[1:]
+text = open(src, encoding="utf-8").read().replace("%h/headroom", app_dir)
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
 say "Installed systemd unit: $UNIT_DIR/headroom.service"
 
 say "Checking configuration and quota"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -14,6 +15,7 @@ log = logging.getLogger("headroom.alerts")
 
 HYSTERESIS = 2.0
 RATE_SECONDS = 6 * 3600
+RETRY_SECONDS = 900
 SYNC_SECONDS = 6 * 3600
 STUCK_SECONDS = 3 * 86400
 STUCK_MIN_BYTES = 1024 ** 3
@@ -34,7 +36,7 @@ def prefs_for(cfg, store) -> Dict[str, Any]:
     saved = store.setting(PREFS_KEY, {}) if store is not None else {}
     if not isinstance(saved, dict):
         saved = {}
-    getting = _percent(saved.get("getting_full_percent"), cfg.warning)
+    getting = min(98.0, _percent(saved.get("getting_full_percent"), cfg.warning))
     nearly = _percent(saved.get("nearly_full_percent"), cfg.high)
     if nearly <= getting:
         nearly = min(99.0, getting + 1.0)
@@ -53,7 +55,7 @@ def save_prefs(cfg, store, incoming: Dict[str, Any]) -> Dict[str, Any]:
         if key in incoming:
             current[key] = bool(incoming[key])
     if "getting_full_percent" in incoming:
-        current["getting_full_percent"] = _percent(incoming.get("getting_full_percent"), current["getting_full_percent"])
+        current["getting_full_percent"] = min(98.0, _percent(incoming.get("getting_full_percent"), current["getting_full_percent"]))
     if "nearly_full_percent" in incoming:
         current["nearly_full_percent"] = _percent(incoming.get("nearly_full_percent"), current["nearly_full_percent"])
     if current["nearly_full_percent"] <= current["getting_full_percent"]:
@@ -62,34 +64,87 @@ def save_prefs(cfg, store, incoming: Dict[str, Any]) -> Dict[str, Any]:
     return current
 
 
+def _has_subs(store) -> bool:
+    if store is None:
+        return False
+    return bool(store.list_push_subscriptions())
+
+
+def _retry_ready(state: Dict[str, Any], kind: str, stamp: int) -> bool:
+    after = int((state.get("retry_after") or {}).get(kind) or 0)
+    return stamp >= after
+
+
+def _set_retry(state: Dict[str, Any], kind: str, stamp: int) -> None:
+    retries = dict(state.get("retry_after") or {})
+    retries[kind] = stamp + RETRY_SECONDS
+    state["retry_after"] = retries
+
+
+def _clear_retry(state: Dict[str, Any], kind: str) -> None:
+    retries = dict(state.get("retry_after") or {})
+    if kind in retries:
+        retries.pop(kind, None)
+        state["retry_after"] = retries
+
+
+def _state_sig(state: Dict[str, Any]) -> str:
+    return json.dumps(state, sort_keys=True)
+
+
 def evaluate_space(cfg, store, reading, sender=None, now: Optional[int] = None) -> List[Dict[str, Any]]:
     """Notify when free space crosses Getting full or Nearly full, with hysteresis."""
     if reading is None or not reading.total:
         return []
     stamp = int(now if now is not None else time.time())
     percent = reading.used / float(reading.total) * 100.0
+    candidate = None
+    candidate_band = ""
+    candidate_recovering = False
     with _LOCK:
         prefs = prefs_for(cfg, store)
         state = _state(store)
+        before = _state_sig(state)
         previous = state.get("space_band") or "ok"
         band = space_band(percent, previous, prefs["getting_full_percent"], prefs["nearly_full_percent"])
         state["space_band"] = band
         notified = state.get("space_notified") or "ok"
-        sent = []
+        if not _has_subs(store):
+            if notified != "ok":
+                state["space_notified"] = "ok"
+            if _state_sig(state) != before:
+                _save_state(store, state)
+            return []
         if _rank(band) > _rank(notified):
             alert = _space_alert(cfg, reading, band, recovering=False)
-            if alert and prefs.get(band) and _allowed(state, "space:" + band, stamp, recovery=False):
-                if _deliver(cfg, store, alert, sender):
-                    state["space_notified"] = band
-                    _mark(state, "space:" + band, stamp)
-                    sent.append(alert)
+            key = "space:" + band
+            if alert and prefs.get(band) and _allowed(state, key, stamp, recovery=False) and _retry_ready(state, key, stamp):
+                candidate = alert
+                candidate_band = band
+                candidate_recovering = False
         elif _rank(band) < _rank(notified):
             alert = _space_alert(cfg, reading, notified, recovering=True)
-            if alert and _deliver(cfg, store, alert, sender):
-                state["space_notified"] = band
-                sent.append(alert)
+            key = "space:recover:" + notified
+            if alert and prefs.get(notified) and _allowed(state, key, stamp, recovery=False) and _retry_ready(state, key, stamp):
+                candidate = alert
+                candidate_band = band
+                candidate_recovering = True
+        if _state_sig(state) != before:
+            _save_state(store, state)
+    if candidate is None:
+        return []
+    delivered = _deliver(cfg, store, candidate, sender)
+    with _LOCK:
+        state = _state(store)
+        key = ("space:recover:" + (state.get("space_notified") or "ok")) if candidate_recovering else ("space:" + candidate_band)
+        if delivered:
+            state["space_notified"] = candidate_band
+            _mark(state, key, stamp)
+            _clear_retry(state, key)
+        else:
+            _set_retry(state, key, stamp)
         _save_state(store, state)
-        return sent
+    return [candidate] if delivered else []
 
 
 def evaluate_library(cfg, store, sender=None, now: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -97,13 +152,64 @@ def evaluate_library(cfg, store, sender=None, now: Optional[int] = None) -> List
     if library.source_of(cfg) != "live" or store is None:
         return []
     stamp = int(now if now is not None else time.time())
-    sent = []
+    pending = []  # type: List[Tuple[str, Dict[str, Any], str]]
     with _LOCK:
         state = _state(store)
+        before = _state_sig(state)
         prefs = prefs_for(cfg, store)
-        sent.extend(_evaluate_sync(cfg, store, state, prefs, sender, stamp))
-        sent.extend(_evaluate_stuck(cfg, store, state, prefs, sender, stamp))
-        _save_state(store, state)
+        if not cfg.tr_enabled and state.get("transmission_since"):
+            state.pop("transmission_since", None)
+            state.pop("transmission_error", None)
+        has_subs = _has_subs(store)
+        if not has_subs:
+            state["sync_alerted"] = False
+            meta = store.library_meta() or {}
+            if not meta.get("error"):
+                state.pop("library_since", None)
+            if _state_sig(state) != before:
+                _save_state(store, state)
+            return []
+        sync_cand = _plan_sync(cfg, store, state, prefs, stamp)
+        if sync_cand is not None:
+            pending.append(sync_cand)
+        stuck_cand = _plan_stuck(cfg, state, prefs, stamp)
+        if stuck_cand is not None:
+            pending.append(stuck_cand)
+        if _state_sig(state) != before:
+            _save_state(store, state)
+    sent = []
+    for kind, alert, extra in pending:
+        delivered = _deliver(cfg, store, alert, sender)
+        with _LOCK:
+            state = _state(store)
+            if kind == "sync_down":
+                if delivered:
+                    state["sync_alerted"] = True
+                    _mark(state, "sync", stamp)
+                    _clear_retry(state, "sync")
+                    sent.append(alert)
+                else:
+                    _set_retry(state, "sync", stamp)
+            elif kind == "sync_up":
+                if delivered:
+                    state["sync_alerted"] = False
+                    _mark(state, "sync:recover", stamp)
+                    _clear_retry(state, "sync:recover")
+                    sent.append(alert)
+                else:
+                    _set_retry(state, "sync:recover", stamp)
+            elif kind == "stuck":
+                if delivered:
+                    stuck_files = state.get("stuck_files") or {}
+                    if isinstance(stuck_files, dict) and extra in stuck_files and isinstance(stuck_files[extra], dict):
+                        stuck_files[extra]["notified"] = True
+                        state["stuck_files"] = stuck_files
+                    _mark(state, "stuck", stamp)
+                    _clear_retry(state, "stuck")
+                    sent.append(alert)
+                else:
+                    _set_retry(state, "stuck", stamp)
+            _save_state(store, state)
     return sent
 
 
@@ -153,6 +259,7 @@ def note_transmission(store, error: Optional[str], now: Optional[int] = None) ->
 
 def _note_transmission(store, error: Optional[str], stamp: int) -> None:
     state = _state(store)
+    before = _state_sig(state)
     if error:
         if not state.get("transmission_since"):
             state["transmission_since"] = stamp
@@ -160,7 +267,8 @@ def _note_transmission(store, error: Optional[str], stamp: int) -> None:
     else:
         state.pop("transmission_since", None)
         state.pop("transmission_error", None)
-    _save_state(store, state)
+    if _state_sig(state) != before:
+        _save_state(store, state)
 
 
 def observe_incomplete(cfg, store, items: List[Dict[str, Any]], now: Optional[int] = None) -> None:
@@ -220,57 +328,45 @@ def live_incomplete(cfg, store) -> List[Dict[str, Any]]:
     return rows
 
 
-def _evaluate_sync(cfg, store, state, prefs, sender, stamp) -> List[Dict[str, Any]]:
+def _plan_sync(cfg, store, state, prefs, stamp):
     meta = store.library_meta() or {}
     library_bad = bool(meta.get("error"))
-    synced = int(meta.get("synced_at") or 0)
+    last_ok = max(int(meta.get("synced_at") or 0), int(meta.get("hourly_at") or 0))
     if library_bad:
         if not state.get("library_since"):
-            state["library_since"] = synced or stamp
+            state["library_since"] = last_ok or stamp
     else:
         state.pop("library_since", None)
     problems = []
     if library_bad and stamp - int(state.get("library_since") or stamp) >= SYNC_SECONDS:
         problems.append(str(meta.get("error") or "The library refresh failed."))
     transmission_since = int(state.get("transmission_since") or 0)
-    if transmission_since and stamp - transmission_since >= SYNC_SECONDS:
+    if cfg.tr_enabled and transmission_since and stamp - transmission_since >= SYNC_SECONDS:
         problems.append(str(state.get("transmission_error") or "Transmission did not respond."))
-    sent = []
     alerted = bool(state.get("sync_alerted"))
     if problems and prefs.get("sync") and not alerted:
-        body = problems[0]
-        alert = _payload(
-            cfg,
-            "Headroom couldn't refresh",
-            body,
-            _url(cfg, "/"),
-            "sync",
-        )
-        if _allowed(state, "sync", stamp, recovery=False) and _deliver(cfg, store, alert, sender):
-            state["sync_alerted"] = True
-            _mark(state, "sync", stamp)
-            sent.append(alert)
-    elif not problems and alerted:
-        alert = _payload(
-            cfg,
-            "Headroom can refresh again",
-            "Plex, Tautulli, Sonarr, Radarr, and Transmission are responding.",
-            _url(cfg, "/"),
-            "sync",
-        )
-        if _deliver(cfg, store, alert, sender):
-            state["sync_alerted"] = False
-            sent.append(alert)
-    return sent
+        if _allowed(state, "sync", stamp, recovery=False) and _retry_ready(state, "sync", stamp):
+            alert = _payload(cfg, "Headroom couldn't refresh", problems[0], _url(cfg, "/"), "sync")
+            return ("sync_down", alert, "")
+    elif not problems and alerted and prefs.get("sync"):
+        if _allowed(state, "sync:recover", stamp, recovery=False) and _retry_ready(state, "sync:recover", stamp):
+            alert = _payload(
+                cfg,
+                "Headroom can refresh again",
+                "Plex, Tautulli, Sonarr, Radarr, and Transmission are responding.",
+                _url(cfg, "/"),
+                "sync",
+            )
+            return ("sync_up", alert, "")
+    return None
 
 
-def _evaluate_stuck(cfg, store, state, prefs, sender, stamp) -> List[Dict[str, Any]]:
+def _plan_stuck(cfg, state, prefs, stamp):
     current = state.get("stuck_files") or {}
-    if not isinstance(current, dict):
-        current = {}
-    if not prefs.get("stuck"):
-        return []
-    sent = []
+    if not isinstance(current, dict) or not prefs.get("stuck"):
+        return None
+    if not _allowed(state, "stuck", stamp, recovery=False) or not _retry_ready(state, "stuck", stamp):
+        return None
     for path, row in current.items():
         if not isinstance(row, dict):
             continue
@@ -280,9 +376,7 @@ def _evaluate_stuck(cfg, store, state, prefs, sender, stamp) -> List[Dict[str, A
             continue
         if stamp - int(row.get("progress_at") or stamp) < STUCK_SECONDS:
             continue
-        if not _allowed(state, "stuck", stamp, recovery=False):
-            break
-        name = row["name"] or "A download"
+        name = row.get("name") or "A download"
         alert = _payload(
             cfg,
             "A download looks stuck",
@@ -290,13 +384,8 @@ def _evaluate_stuck(cfg, store, state, prefs, sender, stamp) -> List[Dict[str, A
             _url(cfg, "/look/incomplete"),
             "stuck",
         )
-        if _deliver(cfg, store, alert, sender):
-            row["notified"] = True
-            _mark(state, "stuck", stamp)
-            sent.append(alert)
-            break
-    state["stuck_files"] = current
-    return sent
+        return ("stuck", alert, path)
+    return None
 
 
 def _space_alert(cfg, reading, band: str, recovering: bool) -> Optional[Dict[str, Any]]:

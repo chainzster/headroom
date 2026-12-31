@@ -142,8 +142,10 @@
 
   /* ---------- remembered choices ---------- */
 
+  var isFixtureMode = document.body.getAttribute("data-source") === "fixture";
   var store = load();
   function load() {
+    if (!isFixtureMode) return { kept: {}, removed: {} };
     try {
       var s = JSON.parse(localStorage.getItem(STORE_KEY));
       if (s && s.kept && s.removed) return s;
@@ -151,16 +153,20 @@
     return { kept: {}, removed: {} };
   }
   function save() {
+    if (!isFixtureMode) return;
     try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch (e) { /* not persisted */ }
   }
   function keepId(e) { return e.show_id || e.id; }
   function isKept(e) {
-    var id = keepId(e);
-    if (id in store.kept) return store.kept[id];
-    if (e.id in store.kept) return store.kept[e.id];
+    if (isFixtureMode) {
+      var id = keepId(e);
+      if (id in store.kept) return store.kept[id];
+      if (e.id in store.kept) return store.kept[e.id];
+    }
     return !!e.kept;
   }
   function removedBytes(kind) {
+    if (!isFixtureMode) return 0;
     return Object.keys(store.removed).reduce(function (a, id) {
       var it = store.removed[id];
       return a + (!kind || it.kind === kind ? it.bytes : 0);
@@ -385,7 +391,6 @@
     document.addEventListener("submit", function (ev) {
       if (!ev.defaultPrevented && ev.target.tagName === "FORM") showBar(null);
     });
-    window.addEventListener("beforeunload", function () {});
   }
   function initShell() {
     initNavigationFeedback();
@@ -458,7 +463,9 @@
         var detail = document.getElementById(row.getAttribute("aria-controls"));
         detail.hidden = open;
         if (!open && detail.getAttribute("data-detail-url")) {
-          detail.innerHTML = '<div class="row-spinner" role="status"><span class="spinner" aria-hidden="true"></span><span class="sr-only">Loading details</span></div>';
+          if (detail.dataset.ready !== "1") {
+            detail.innerHTML = '<div class="row-spinner" role="status"><span class="spinner" aria-hidden="true"></span><span class="sr-only">Loading details</span></div>';
+          }
           ensureDetail(detail).then(function () {
             loadItemHistory(detail);
             detail.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -496,8 +503,15 @@
       var copy = ev.target.closest("[data-copy]");
       if (copy) {
         var path = copy.getAttribute("data-copy") || "";
-        if (navigator.clipboard) navigator.clipboard.writeText(path).catch(function () {});
-        showToast("Path copied");
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(path).then(function () {
+            showToast("Path copied");
+          }).catch(function () {
+            showToast("Couldn’t copy path");
+          });
+        } else {
+          showToast("Couldn’t copy path");
+        }
         return;
       }
       if (ev.target.closest("[data-reset-preview]")) {
@@ -525,6 +539,7 @@
       if (li && window.headroomPaint) window.headroomPaint(li.getAttribute("data-id"));
     }).catch(function () {
       detail._loading = null;
+      detail.innerHTML = '<p class="card-sub">Couldn’t load details. Tap the row to try again.</p>';
     });
     return detail._loading;
   }
@@ -740,18 +755,15 @@
   function initSelectAll() {
     var partialAll = $("[data-select-all-partials]");
     if (partialAll) partialAll.addEventListener("change", function () {
-      $$("[data-partial]").forEach(function (input) {
-        input.checked = partialAll.checked;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      var boxes = $$("[data-partial]");
+      boxes.forEach(function (input) { input.checked = partialAll.checked; });
+      if (boxes.length) boxes[boxes.length - 1].dispatchEvent(new Event("change", { bubbles: true }));
     });
     var swapAll = $("[data-select-all-swaps]");
     if (swapAll) swapAll.addEventListener("change", function () {
-      $$("[data-swap]").forEach(function (input) {
-        if (input.disabled) return;
-        input.checked = swapAll.checked;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      var boxes = $$("[data-swap]").filter(function (input) { return !input.disabled; });
+      boxes.forEach(function (input) { input.checked = swapAll.checked; });
+      if (boxes.length) boxes[boxes.length - 1].dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
 
@@ -969,7 +981,7 @@
         note.hidden = !hidden;
         note.textContent = hidden ? hidden + " selected items are hidden by this filter" : "";
       }
-      var targetBtn = $(".target-form .btn-primary");
+      var targetBtn = $(".target-form button[type='submit']");
       if (targetBtn) targetBtn.classList.toggle("btn-primary", !sel.length);
       keepClearOfDock(dock);
     }
@@ -985,14 +997,47 @@
 
     /* space target */
 
+    var planTicket = 0;
+    var entriesReady = null;
+    function loadAllEntries() {
+      var entriesUrl = list.getAttribute("data-entries-url");
+      if (!entriesUrl || entries.length >= (+list.getAttribute("data-entry-total") || 0)) {
+        return Promise.resolve();
+      }
+      if (!entriesReady) {
+        entriesReady = fetchJson(entriesUrl).then(function (data) {
+          ingest(data.entries || []);
+          render();
+        }).catch(function () {
+          entriesReady = null;
+        });
+      }
+      return entriesReady;
+    }
+
     function pickForTarget(gb) {
+      var ticket = ++planTicket;
       targetResult.textContent = "Picking…";
-      var ready = entriesUrl && entries.length < (+list.getAttribute("data-entry-total") || 0)
-        ? fetchJson(entriesUrl).then(function (data) { ingest(data.entries || []); })
-        : Promise.resolve();
-      ready.then(function () { return fetchJson(planUrl(list.getAttribute("data-plan"), gb, entries)); })
+      loadAllEntries()
+        .then(function () { return fetchJson(planUrl(list.getAttribute("data-plan"), gb, entries)); })
         .then(function (plan) {
-          plan.picked.forEach(function (id) { if (byId[id]) selected[id] = true; });
+          if (ticket !== planTicket) return;
+          selected = {};
+          (plan.picked || []).forEach(function (id) {
+            if (id.indexOf("show-") === 0) {
+              var expanded = false;
+              Object.keys(byId).forEach(function (rid) {
+                var r = byId[rid];
+                if (r && r.e && r.e.show_id === id && r.e.kind === "season" && isRanked(r.e) && !isKept(r.e) && !gone(r.e)) {
+                  selected[rid] = true;
+                  expanded = true;
+                }
+              });
+              if (!expanded && byId[id]) selected[id] = true;
+            } else if (byId[id]) {
+              selected[id] = true;
+            }
+          });
           limit = PAGE_SIZE;
           render();
           var n = selection().length;
@@ -1003,7 +1048,10 @@
             "The whole list is only " + fmtSize(selectionBytes()) + ", so all of it is selected."));
           targetResult.appendChild(document.createTextNode(" Nothing is deleted until you confirm."));
         })
-        .catch(function () { targetResult.textContent = "Couldn’t pick items. Try again."; });
+        .catch(function () {
+          if (ticket !== planTicket) return;
+          targetResult.textContent = "Couldn’t pick items. Try again.";
+        });
     }
     targetForm.addEventListener("submit", function (ev) {
       ev.preventDefault();
@@ -1018,15 +1066,20 @@
     filters.elements.never.checked = params.get("view") === "never" || document.body.getAttribute("data-start-never") === "1";
     if (document.body.getAttribute("data-start-type") === "season") filters.elements.type.value = "season";
 
+    var filterInputTimer = null;
     filters.addEventListener("change", function () {
+      clearTimeout(filterInputTimer);
       limit = PAGE_SIZE;
       targetResult.textContent = "";
       syncUrl();
       render();
     });
     filters.addEventListener("input", function () {
-      limit = PAGE_SIZE;
-      render();
+      clearTimeout(filterInputTimer);
+      filterInputTimer = setTimeout(function () {
+        limit = PAGE_SIZE;
+        render();
+      }, 120);
     });
     filters.addEventListener("submit", function (ev) { ev.preventDefault(); });
     more.addEventListener("click", function () {
@@ -1241,34 +1294,30 @@
       backBtn.disabled = on;
     }
 
+    var removePlanUrl = list.getAttribute("data-remove-plan-url") || "api/remove/plan";
+    var removeUrl = list.getAttribute("data-remove-url") || "api/remove";
     $("[data-review]").addEventListener("click", function () {
       if (!canDelete()) return;
       var button = $("[data-review]");
       button.disabled = true;
-      postJson("api/remove/plan", { items: selectionPayload(selection()) }).then(function (planned) {
+      postJson(removePlanUrl, { items: selectionPayload(selection()) }).then(function (planned) {
         button.disabled = false;
         plannedReview = planned;
         step("review");
         setBusy(false);
         renderSheet();
         sheet.showModal();
+        $("[data-step=review] .sheet-scroll", sheet).scrollTop = 0;
+        $("[data-step=review] [data-sheet-close]", sheet).focus();
       }).catch(function (err) {
         button.disabled = false;
         showToast(err.message || "Couldn’t prepare the deletion. Try again.");
       });
-      return;
-      step("review");
-      setBusy(false);
-      renderSheet();
-      sheet.showModal();
-      $("[data-step=review] .sheet-scroll", sheet).scrollTop = 0;
-      // Start on the safe choice at every step.
-      $("[data-step=review] [data-sheet-close]", sheet).focus();
     });
     $("[data-continue]", sheet).addEventListener("click", function () {
       var button = $("[data-continue]", sheet);
       button.disabled = true;
-      postJson("api/remove/plan", { items: selectionPayload(selection()) }).then(function (planned) {
+      postJson(removePlanUrl, { items: selectionPayload(selection()) }).then(function (planned) {
         button.disabled = false;
         renderConfirm(planned);
         step("confirm");
@@ -1315,7 +1364,7 @@
           delete chosen[r.id];
           delete preset[r.id];
           doomed.forEach(function (u) {
-            var season = $('[data-season="' + u.id + '"]', r.li);
+            var season = $('[data-season="' + CSS.escape(u.id) + '"]', r.li);
             if (season) season.remove();
           });
         });
@@ -1338,7 +1387,7 @@
         }, 400);
         return;
       }
-      postJson("api/remove", { items: selectionPayload(sel) }).then(function (result) {
+      postJson(removeUrl, { items: selectionPayload(sel) }).then(function (result) {
         setBusy(false);
         var results = result.results || [];
         var failed = results.filter(function (row) { return !row.ok; });
@@ -1346,15 +1395,33 @@
           var deletedIds = {};
           results.forEach(function (row) { if (row.ok) deletedIds[row.id] = true; });
           sel.forEach(function (r) {
-            if (!deletedIds[r.id]) return;
-            units(r.e).forEach(function (u) { store.removed[u.id] = { bytes: u.bytes, kind: u.kind }; });
-            delete selected[r.id];
+            var rUnits = units(r.e);
+            if (deletedIds[r.id]) {
+              rUnits.forEach(function (u) { store.removed[u.id] = { bytes: u.bytes, kind: u.kind }; });
+              delete selected[r.id];
+              return;
+            }
+            var removedAny = false;
+            var remaining = 0;
+            rUnits.forEach(function (u) {
+              if (deletedIds[u.id]) {
+                store.removed[u.id] = { bytes: u.bytes, kind: u.kind };
+                if (chosen[r.id]) delete chosen[r.id][u.id];
+                var sEl = $('[data-season="' + CSS.escape(u.id) + '"]', r.li);
+                if (sEl) sEl.remove();
+                removedAny = true;
+              } else {
+                remaining++;
+              }
+            });
+            if (removedAny && remaining === 0) delete selected[r.id];
           });
           save();
           render();
           var box = $("[data-sheet-error]");
           box.hidden = false;
-          $("[data-sheet-error-text]", box).textContent = (results.length - failed.length) + " items deleted. " +
+          var errText = $("[data-sheet-error-text]", box);
+          if (errText) errText.textContent = (results.length - failed.length) + " items deleted. " +
             failed.length + " couldn’t be deleted. " + failed.map(function (row) {
               return row.title + ": " + (row.error || "the service didn’t respond");
             }).join(" ");
@@ -1403,10 +1470,7 @@
       });
     }
     if (entriesUrl) {
-      fetchJson(entriesUrl).then(function (data) {
-        ingest(data.entries || []);
-        render();
-      }).catch(function () { /* the first rows are already on the page */ });
+      loadAllEntries();
     }
 
     render();
@@ -1415,14 +1479,21 @@
       targetForm.elements.target.value = wanted;
       pickForTarget(wanted);
     }
-    var openRow = byId[params.get("open")];
-    if (openRow && !gone(openRow.e)) {
-      limit = Math.max(limit, openRow.order + 1);
-      render();
-      var fold = openRow.li.closest("details.fold");
-      if (fold) fold.open = true;
-      $(".item-main", openRow.li).click();
-      openRow.li.scrollIntoView({ block: "center" });
+    var openId = params.get("open");
+    function openTargetRow() {
+      var openRow = byId[openId];
+      if (openRow && !gone(openRow.e)) {
+        limit = Math.max(limit, openRow.order + 1);
+        render();
+        var fold = openRow.li.closest("details.fold");
+        if (fold) fold.open = true;
+        $(".item-main", openRow.li).click();
+        openRow.li.scrollIntoView({ block: "center" });
+      }
+    }
+    if (openId) {
+      if (byId[openId]) openTargetRow();
+      else loadAllEntries().then(openTargetRow);
     }
   }
 
@@ -1438,6 +1509,7 @@
     setText("[data-used-text]", fmtSize(used) + " of " + fmtSize(total) + " used · " + Math.round(percent) + "%");
     ["movies", "tv"].forEach(function (kind) {
       var seg = $('[data-cat-seg="' + kind + '"]', box);
+      if (!seg) return;
       var bytes = +seg.dataset.bytes - removedBytes(kind);
       seg.style.flexBasis = (bytes / total * 100).toFixed(2) + "%";
       setTip(seg, seg.getAttribute("data-tip").replace(/:.*/, ": " + fmtSize(bytes)));
@@ -1465,7 +1537,6 @@
       var on = isRanked(e) && !isKept(e);
       if (on) position++;
       li.hidden = !on || position > 5;
-      if (on) position++;
     });
 
     var wrap = $(".next-target");
@@ -1770,7 +1841,7 @@
       postJson(button.getAttribute("data-plan"), { items: pending })
         .then(function (plan) {
           button.disabled = false;
-          $("[data-duplicate-heading]").textContent = "Permanently delete " + plural(plan.count, "copy") + "?";
+          $("[data-duplicate-heading]").textContent = "Permanently delete " + plural(plan.count, "copy", "copies") + "?";
           $("[data-duplicate-sheet-text]").textContent = "This deletes only the selected copy and frees " + fmtSize(plan.bytes) + ". The copy Plex, Sonarr, or Radarr already uses stays.";
           var names = $("[data-duplicate-names]");
           names.textContent = "";
@@ -1782,7 +1853,7 @@
               : ("Delete " + (item.title || "this copy") + ". The other copy stays.");
             names.appendChild(li);
           });
-          $("[data-duplicate-confirm]").textContent = "Delete " + plural(plan.count, "copy");
+          $("[data-duplicate-confirm]").textContent = "Delete " + plural(plan.count, "copy", "copies");
           sheet.showModal();
         })
         .catch(function (err) {
@@ -1798,15 +1869,18 @@
           confirmBtn.disabled = false;
           sheet.close();
           pending.forEach(function (item) {
-            var input = document.querySelector('[data-duplicate][value="' + item.id + '"]');
+            var input = document.querySelector('[data-duplicate][value="' + CSS.escape(item.id) + '"]');
             if (input) input.closest("li").remove();
           });
+          if (all) all.checked = false;
           paint();
-          if (status) status.textContent = "Deleted " + plural(result.count || pending.length, "copy") +
+          if (status) status.textContent = "Deleted " + plural(result.count || pending.length, "copy", "copies") +
             ". Freed " + fmtSize(result.bytes || 0) + ".";
         })
         .catch(function (err) {
           confirmBtn.disabled = false;
+          var errLine = $("[data-duplicate-sheet-text]");
+          if (errLine) errLine.textContent = err.message || "Couldn’t delete those copies. Try again.";
           if (status) status.textContent = err.message || "Couldn’t delete those copies. Try again.";
         });
     });
@@ -1937,7 +2011,7 @@
       var TB = 1024 * GiB;
       var max = Math.max.apply(null, points.map(function (p) { return Math.max(used(p), p[p.length - 1]); }));
       var stepY = max > 2 * TB ? TB : TB / 2;
-      var top = Math.ceil(max / stepY) * stepY;
+      var top = Math.ceil(max / stepY) * stepY || stepY;
       var m = { l: 0, r: 52, t: 8, b: 22 };
       var pw = W - m.l - m.r, ph = H - m.t - m.b;
       var t0 = first[0], span = (last[0] - t0) || 1;
@@ -2223,21 +2297,23 @@
     if (!button) return;
     button.addEventListener("click", function () {
       var label = $("[data-scan-text]");
+      var url = button.getAttribute("data-rescan-url") || "api/rescan";
       button.disabled = true;
       button.textContent = "";
       button.appendChild(el("span", "spinner"));
       button.appendChild(document.createTextNode("Scanning…"));
-      label.textContent = "Scanning at low priority…";
-      fetch("api/rescan", { method: "POST", headers: { "X-Headroom": "1" } })
-        .then(function () {
+      if (label) label.textContent = "Scanning at low priority…";
+      fetch(url, { method: "POST", credentials: "same-origin", headers: { "X-Headroom": "1" } })
+        .then(function (resp) {
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
           button.disabled = false;
           button.textContent = "Rescan";
-          label.textContent = "Scan started";
+          if (label) label.textContent = "Scan started";
         })
         .catch(function () {
           button.disabled = false;
           button.textContent = "Rescan";
-          label.textContent = "Couldn’t start a scan";
+          if (label) label.textContent = "Couldn’t start a scan";
         });
     });
   }
@@ -2590,46 +2666,42 @@
     return active;
   }
 
-  // Remember an inline Add to Radarr result for this page.
-  document.addEventListener("click", function (ev) {
-    var add = ev.target.closest(".swap-inline button");
-    if (!add) return;
-    var mark = add.closest("[data-replace-pending]");
-    var row = add.closest("li[data-id]");
-    if (!mark || !row) return;
-    var observer = new MutationObserver(function () {
-      if (!mark.querySelector("button") && mark.getAttribute("data-swap-state") === "no_release") {
-        swapAdded[row.getAttribute("data-id")] = mark.textContent;
-      }
-      observer.disconnect();
-    });
-    observer.observe(mark, { childList: true });
-  });
-
   var swapPollTimer = null;
   var swapPollInFlight = false;
   var swapPollAgain = false;
+  var swapPollStopped = false;
   var swapLastJobs = {};
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && !swapPollStopped && !swapPollInFlight) {
+      pollSwapJobs();
+    }
+  });
   function pollSwapJobs() {
     clearTimeout(swapPollTimer);
+    if (swapPollStopped) return;
+    if (document.hidden) return;
     if (swapPollInFlight) { swapPollAgain = true; return; }
     swapPollInFlight = true;
     fetch(swapStatusUrl(), { credentials: "same-origin", cache: "no-store" })
       .then(function (resp) {
+        if (resp.status === 401 || resp.status === 403) {
+          swapPollStopped = true;
+          throw new Error("Auth required");
+        }
         if (!resp.ok) throw new Error("Status unavailable");
-        return resp.json();
+        return resp.json().catch(function () { return {}; });
       })
       .then(function (data) {
-        swapLastJobs = data.jobs || {};
+        swapLastJobs = (data && data.jobs) || {};
         var active = paintSwapJobs(swapLastJobs);
         swapPollInFlight = false;
         if (swapPollAgain) { swapPollAgain = false; pollSwapJobs(); return; }
-        swapPollTimer = setTimeout(pollSwapJobs, active ? 1000 : 15000);
+        if (!document.hidden) swapPollTimer = setTimeout(pollSwapJobs, active ? 1000 : 15000);
       })
       .catch(function () {
         swapPollInFlight = false;
         swapPollAgain = false;
-        swapPollTimer = setTimeout(pollSwapJobs, 15000);
+        if (!swapPollStopped && !document.hidden) swapPollTimer = setTimeout(pollSwapJobs, 15000);
       });
   }
   function swapStatusUrl() {
@@ -2804,11 +2876,18 @@
         }
       });
     }
+    var pollTimer = null;
+    var pollActive = false;
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && pollActive && !pollTimer) poll();
+    });
+
     function recalcGroupCounts(groupKey) {
-      var sec = $('[data-fix-group="' + groupKey + '"]');
+      var escKey = CSS.escape(groupKey);
+      var sec = $('[data-fix-group="' + escKey + '"]');
       if (!sec) return;
-      var activeRows = $$('[data-fix-list="' + groupKey + '"] > .fix-item:not(.is-removed)', sec);
-      var decisionRows = $$('[data-fix-decision-list="' + groupKey + '"] > .fix-item:not(.is-removed)', sec);
+      var activeRows = $$('[data-fix-list="' + escKey + '"] > .fix-item:not(.is-removed)', sec);
+      var decisionRows = $$('[data-fix-decision-list="' + escKey + '"] > .fix-item:not(.is-removed)', sec);
       var total = activeRows.length + decisionRows.length;
       var bytes = 0;
       activeRows.concat(decisionRows).forEach(function (li) {
@@ -2818,14 +2897,14 @@
       sec.setAttribute("data-group-bytes", String(bytes));
       var meta = $("[data-fix-group-meta]", sec);
       if (meta) meta.textContent = total + " · " + fmtSize(bytes);
-      var tabBadge = $('[data-fix-tab-count="' + groupKey + '"]');
+      var tabBadge = $('[data-fix-tab-count="' + escKey + '"]');
       if (tabBadge) {
         if (total > 0) tabBadge.textContent = String(total);
         else tabBadge.remove();
       }
-      var decBadge = $('[data-decision-count="' + groupKey + '"]');
+      var decBadge = $('[data-decision-count="' + escKey + '"]');
       if (decBadge) decBadge.textContent = String(decisionRows.length);
-      var decBox = $('[data-fix-decision="' + groupKey + '"]');
+      var decBox = $('[data-fix-decision="' + escKey + '"]');
       if (decBox && decisionRows.length === 0) decBox.hidden = true;
       var fixable = $$('.fix-item[data-selectable="1"]:not(.is-removed)').length;
       updateNavBadge(fixable);
@@ -2939,12 +3018,20 @@
         headers: { "Content-Type": "application/json", "X-CSRF-Token": body.csrf, "X-Headroom": "1" },
         credentials: "same-origin",
         body: JSON.stringify(body)
-      }).then(function (resp) { return resp.json().then(function (data) { data._ok = resp.ok; return data; }); });
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          data._ok = resp.ok;
+          data._status = resp.status;
+          return data;
+        });
+      });
     }
     run.addEventListener("click", function () {
       chosen = selected();
       chosenGroup = activeKey();
+      run.disabled = true;
       send(apiUrl("data-plan"), { ids: chosen, group: chosenGroup }).then(function (data) {
+        run.disabled = false;
         if (!data._ok) {
           showToast(data.error || "Couldn’t prepare those fixes. Try again.");
           return;
@@ -2958,6 +3045,9 @@
           list.appendChild(li);
         });
         sheet.showModal();
+      }).catch(function () {
+        run.disabled = false;
+        showToast("Couldn’t prepare those fixes. Try again.");
       });
     });
     $$("[data-fix-close]").forEach(function (btn) {
@@ -2981,11 +3071,32 @@
           showToast(data.error || "Couldn’t start those fixes. Try again.");
           return;
         }
+        pollActive = true;
         poll();
+      }).catch(function () {
+        ids.forEach(function (id) { setRowState(id, "failed", "Error", "Couldn’t reach Headroom."); });
+        setBanner("Couldn’t start those fixes.", false);
+        showToast("Couldn’t start those fixes. Try again.");
       });
     });
+    function schedulePoll(ms) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+      if (!pollActive || document.hidden) return;
+      pollTimer = setTimeout(poll, ms);
+    }
     function poll() {
-      fetch(apiUrl("data-status"), { credentials: "same-origin" }).then(function (resp) { return resp.json(); }).then(function (data) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+      if (document.hidden) return;
+      fetch(apiUrl("data-status"), { credentials: "same-origin" }).then(function (resp) {
+        if (resp.status === 401 || resp.status === 403) {
+          pollActive = false;
+          throw new Error("Auth required");
+        }
+        if (!resp.ok) throw new Error("Status unavailable");
+        return resp.json().catch(function () { return {}; });
+      }).then(function (data) {
         var job = data.job || {};
         (job.item_ids || []).forEach(function (id) {
           if (!handledResults[id] && job.running) {
@@ -3009,9 +3120,11 @@
         });
         if (typeof data.fixable === "number") updateNavBadge(data.fixable);
         if (job.running) {
+          pollActive = true;
           setBanner("Fixing " + (job.current || "items") + " (" + (job.done || 0) + " of " + (job.total || 0) + ")…", true);
-          setTimeout(poll, 500);
+          schedulePoll(500);
         } else {
+          pollActive = false;
           var parts = [];
           if (fixedCount) parts.push("Fixed " + fixedCount);
           if (pendingCount) parts.push(pendingCount + " rescanning");
@@ -3032,6 +3145,8 @@
             });
           }
         }
+      }).catch(function () {
+        if (pollActive) schedulePoll(3000);
       });
     }
 
@@ -3086,39 +3201,78 @@
     function loadCandidates(picker, query) {
       var itemId = picker.getAttribute("data-id");
       if (!itemId) return;
+      var ticket = (picker._candTicket || 0) + 1;
+      picker._candTicket = ticket;
       var url = apiUrl("data-candidates") + "?id=" + encodeURIComponent(itemId) + (query ? "&q=" + encodeURIComponent(query) : "");
-      fetch(url, { credentials: "same-origin" }).then(function (resp) { return resp.json(); }).then(function (data) {
-        picker.setAttribute("data-loaded", "1");
-        if (data.error) {
-          picker.innerHTML = '<p class="fix-row-error">' + escapeHtml(data.error) + '</p>';
-          return;
-        }
-        renderCandidates(picker, data);
-      }).catch(function () {
-        picker.innerHTML = '<p class="fix-row-error">Couldn’t look up matches.</p>';
-      });
+      fetch(url, { credentials: "same-origin" })
+        .then(function (resp) { return resp.json().catch(function () { return { error: "Couldn’t look up matches." }; }); })
+        .then(function (data) {
+          if (picker._candTicket !== ticket) return;
+          picker.setAttribute("data-loaded", "1");
+          if (data.error) {
+            picker.innerHTML = '<p class="fix-row-error">' + escapeHtml(data.error) + '</p>';
+            return;
+          }
+          renderCandidates(picker, data);
+        }).catch(function () {
+          if (picker._candTicket !== ticket) return;
+          picker.innerHTML = '<p class="fix-row-error">Couldn’t look up matches.</p>';
+        });
     }
 
     function applyRowMatched(itemId, title, year) {
       var row = $('.fix-item[data-id="' + CSS.escape(itemId) + '"]');
       if (!row) return;
+      var gKey = row.getAttribute("data-group") || "";
       row.setAttribute("data-selectable", "1");
       row.setAttribute("data-warning-kind", "");
+      row.classList.remove("fix-decision-item");
       var pill = $("[data-fix-pill]", row);
       if (pill) pill.remove();
       var warn = $(".fix-warn-btn", row);
       if (warn) warn.remove();
       var cb = $("[data-fix-item]", row);
-      if (cb) { cb.removeAttribute("data-ambiguous"); cb.checked = true; }
+      if (!cb) {
+        var rowMain = $(".item-head", row) || $(".row", row) || row;
+        var label = document.createElement("label");
+        label.className = "check";
+        cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.setAttribute("data-fix-item", "");
+        cb.value = itemId;
+        var sr = el("span", "sr-only", "Select " + (title || itemId));
+        label.appendChild(cb);
+        label.appendChild(sr);
+        rowMain.insertBefore(label, rowMain.firstChild);
+      }
+      cb.removeAttribute("data-ambiguous");
+      cb.disabled = false;
+      cb.checked = true;
+      if (gKey && row.closest("[data-fix-decision-list]")) {
+        var activeList = $('[data-fix-list="' + CSS.escape(gKey) + '"]');
+        if (activeList) {
+          activeList.hidden = false;
+          activeList.appendChild(row);
+        }
+      }
       var picker = $("[data-fix-picker]", row);
       if (picker) {
         picker.innerHTML = '<p class="fix-matched-note">Matched to <strong>' + escapeHtml(title || "") + (year ? ' (' + escapeHtml(String(year)) + ')' : '') + '</strong>. Ready to fix.</p>';
       }
-      var gKey = row.getAttribute("data-group") || "";
       if (gKey) recalcGroupCounts(gKey);
       refresh();
       showToast("Matched to " + (title || "title") + (year ? " (" + year + ")" : ""));
     }
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter") return;
+      var input = ev.target && ev.target.closest ? ev.target.closest("[data-picker-query]") : null;
+      if (!input) return;
+      ev.preventDefault();
+      var picker = input.closest("[data-fix-picker]");
+      var searchBtn = picker && $("[data-picker-search]", picker);
+      if (searchBtn) searchBtn.click();
+    });
 
     document.addEventListener("click", function (ev) {
       var rowBtn = ev.target.closest(".fix-item .item-main[aria-controls]");
@@ -3149,6 +3303,9 @@
           }
           applyRowMatched(id, payload.title, payload.year);
           if (typeof data.fixable === "number") updateNavBadge(data.fixable);
+        }).catch(function () {
+          pickBtn.disabled = false;
+          showToast("Couldn’t save match.");
         });
         return;
       }
@@ -3207,6 +3364,9 @@
           if (typeof data.fixable === "number") updateNavBadge(data.fixable);
           refresh();
           showToast("Ignored " + title);
+        }).catch(function () {
+          ignoreBtn.disabled = false;
+          showToast("Couldn’t ignore item.");
         });
         return;
       }
@@ -3222,12 +3382,16 @@
           }
           showToast("Restored item. Reloading…");
           window.location.reload();
+        }).catch(function () {
+          unignoreBtn.disabled = false;
+          showToast("Couldn’t restore item.");
         });
         return;
       }
     });
 
     if (root.getAttribute && root.getAttribute("data-job-running") === "1") {
+      pollActive = true;
       poll();
     }
     refresh();
@@ -3239,7 +3403,12 @@
     var list = $("[data-kept-list]");
     if (!list) return;
     var dock = $("[data-kept-dock]");
-    function picked() { return $$("[data-kept-pick]:checked", list); }
+    function picked() {
+      return $$("[data-kept-pick]:checked", list).filter(function (input) {
+        var row = input.closest("[data-id]");
+        return !row || !row.classList.contains("is-leaving");
+      });
+    }
     function paint() {
       var rows = picked();
       if (dock) dock.hidden = !rows.length;
@@ -3258,22 +3427,32 @@
       if (all) all.checked = false;
       paint();
     });
-    function unkeep(ids) {
+    function unkeep(ids, triggerBtn) {
       if (!ids.length) return;
+      if (triggerBtn) triggerBtn.disabled = true;
       postJson(list.getAttribute("data-unkeep-url"), { ids: ids }).then(function () {
+        if (isFixtureMode) {
+          ids.forEach(function (id) { delete store.kept[id]; });
+          save();
+        }
         ids.forEach(function (id) {
-          var row = list.querySelector('[data-id="' + id + '"]');
+          var row = list.querySelector('[data-id="' + CSS.escape(id) + '"]');
           if (!row) return;
           row.classList.add("is-leaving");
-          setTimeout(function () { row.remove(); }, 180);
+          var cb = row.querySelector("[data-kept-pick]");
+          if (cb) cb.checked = false;
+          setTimeout(function () { row.remove(); paint(); }, 180);
         });
+        if (all) all.checked = false;
         paint();
+        if (triggerBtn) triggerBtn.disabled = false;
         var status = $("[data-kept-status]");
         if (status) status.textContent = ids.length === 1 ? "Unkept." : ids.length + " titles unkept.";
         setTimeout(function () {
           if (!list.querySelector("[data-id]")) location.reload();
         }, 200);
       }).catch(function (err) {
+        if (triggerBtn) triggerBtn.disabled = false;
         var status = $("[data-kept-status]");
         if (status) status.textContent = err.message || "Couldn’t unkeep.";
       });
@@ -3281,11 +3460,11 @@
     list.addEventListener("click", function (ev) {
       var button = ev.target.closest("[data-unkeep]");
       if (!button) return;
-      unkeep([button.getAttribute("data-id")]);
+      unkeep([button.getAttribute("data-id")], button);
     });
     var bulk = $("[data-kept-unkeep]");
     if (bulk) bulk.addEventListener("click", function () {
-      unkeep(picked().map(function (input) { return input.value; }));
+      unkeep(picked().map(function (input) { return input.value; }), bulk);
     });
   }
   if (page === "storage") {
@@ -3307,6 +3486,7 @@
     if (ios && !standalone && hint) hint.hidden = false;
 
     function csrf() { return document.body.getAttribute("data-csrf") || ""; }
+    function safeJson(resp) { return resp.json().catch(function () { return {}; }); }
     function post(url, body) {
       body = body || {};
       body.csrf = csrf();
@@ -3315,7 +3495,7 @@
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf(), "X-Headroom": "1" },
         credentials: "same-origin",
         body: JSON.stringify(body)
-      }).then(function (resp) { return resp.json().then(function (data) { data._ok = resp.ok; return data; }); });
+      }).then(function (resp) { return safeJson(resp).then(function (data) { data._ok = resp.ok; return data; }); });
     }
     function label() {
       var ua = navigator.userAgent || "";
@@ -3353,7 +3533,7 @@
       subscription().then(function (sub) {
         var endpoint = sub ? sub.endpoint : "";
         return fetch(root.getAttribute("data-push") + (endpoint ? "?endpoint=" + encodeURIComponent(endpoint) : ""), { credentials: "same-origin" })
-          .then(function (resp) { return resp.json(); })
+          .then(safeJson)
           .then(function (data) {
             var current = (data.devices || []).filter(function (device) { return device.current; })[0];
             setEnabled(!!(sub && current));
@@ -3378,12 +3558,15 @@
         if (state) state.textContent = "This browser cannot receive notifications.";
         return;
       }
+      enable.disabled = true;
       Notification.requestPermission().then(function (permission) {
         if (permission !== "granted") {
+          enable.disabled = false;
           if (state) state.textContent = "Notifications are blocked for this device.";
           return;
         }
-        return fetch(root.getAttribute("data-push"), { credentials: "same-origin" }).then(function (resp) { return resp.json(); }).then(function (info) {
+        return fetch(root.getAttribute("data-push"), { credentials: "same-origin" }).then(safeJson).then(function (info) {
+          if (!info.public_key) throw new Error("Missing push key.");
           return navigator.serviceWorker.ready.then(function (reg) {
             return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64(info.public_key) });
           });
@@ -3391,18 +3574,23 @@
           var json = sub.toJSON();
           return post(root.getAttribute("data-subscribe"), { endpoint: json.endpoint, keys: json.keys, label: label() });
         }).then(function (data) {
+          enable.disabled = false;
           if (!data._ok) throw new Error(data.error || "Could not save this device.");
           setEnabled(true);
           renderDevices(data.devices || []);
         });
       }).catch(function () {
+        enable.disabled = false;
         if (state) state.textContent = "Could not turn on notifications.";
       });
     });
     if (test) test.addEventListener("click", function () {
+      test.disabled = true;
       post(root.getAttribute("data-test"), {}).then(function (data) {
+        test.disabled = false;
         if (state) state.textContent = data._ok ? "Test notification sent." : (data.error || "The test notification could not be sent.");
       }).catch(function () {
+        test.disabled = false;
         if (state) state.textContent = "The test notification could not be sent.";
       });
     });
@@ -3410,6 +3598,7 @@
       var button = event.target.closest("[data-notify-remove]");
       if (!button) return;
       var id = button.getAttribute("data-notify-remove");
+      button.disabled = true;
       subscription().then(function (sub) {
         return post(root.getAttribute("data-unsubscribe"), { id: Number(id), endpoint: sub ? sub.endpoint : "" });
       }).then(function () {
@@ -3417,12 +3606,14 @@
       }).then(function (sub) {
         if (!sub) return null;
         return fetch(root.getAttribute("data-push") + "?endpoint=" + encodeURIComponent(sub.endpoint), { credentials: "same-origin" })
-          .then(function (resp) { return resp.json(); })
+          .then(safeJson)
           .then(function (data) {
             var still = (data.devices || []).some(function (device) { return device.current; });
             if (!still) return sub.unsubscribe();
           });
-      }).then(refresh).catch(function () {});
+      }).then(refresh).catch(function () {
+        button.disabled = false;
+      });
     });
     refresh();
   }
@@ -3449,6 +3640,10 @@
     return { "Content-Type": "application/json", "X-CSRF-Token": csrf };
   }
 
+  function _safeJsonResp(r) {
+    return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, data: d }; });
+  }
+
   document.addEventListener("click", function (event) {
     var btn = event.target.closest("[data-sign-out]");
     if (!btn) return;
@@ -3460,8 +3655,8 @@
       credentials: "same-origin",
       headers: _csrfHeader(),
       body: "{}"
-    }).then(function (r) { return r.json(); }).then(function (data) {
-      window.location.replace((data && data.redirect) || (document.body.getAttribute("data-sw-scope") || "/") + "login");
+    }).then(_safeJsonResp).then(function (res) {
+      window.location.replace((res.data && res.data.redirect) || (document.body.getAttribute("data-sw-scope") || "/") + "login");
     }).catch(function () {
       btn.disabled = false;
     });
@@ -3488,11 +3683,7 @@
       status.hidden = false;
     }
 
-    function esc(text) {
-      var div = document.createElement("div");
-      div.textContent = String(text || "");
-      return div.innerHTML;
-    }
+    var esc = escapeHtml;
 
     function renderPasskeys(rows) {
       if (!pkList) return;
@@ -3561,7 +3752,7 @@
           body: "{}"
         }).then(function (r) {
           if (!r.ok) throw new Error("Could not start passkey registration.");
-          return r.json();
+          return r.json().catch(function () { throw new Error("Could not start passkey registration."); });
         }).then(function (opts) {
           var pub = Object.assign({}, opts);
           pub.challenge = _b64uToBytes(opts.challenge);
@@ -3591,7 +3782,7 @@
             credentials: "same-origin",
             headers: _csrfHeader(),
             body: JSON.stringify({ credential: serialized, name: defaultName })
-          }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); });
+          }).then(_safeJsonResp);
         }).then(function (res) {
           addBtn.disabled = false;
           if (!res.ok || !res.data.ok) throw new Error((res.data && res.data.error) || "Could not save passkey.");
@@ -3610,43 +3801,53 @@
         var ren = event.target.closest("[data-passkey-rename]");
         if (ren) {
           var id = ren.getAttribute("data-passkey-rename");
-          var row = pkList.querySelector('[data-passkey-row="' + id + '"]');
+          var row = pkList.querySelector('[data-passkey-row="' + CSS.escape(id) + '"]');
           var current = row && row.querySelector("[data-passkey-name]") ? row.querySelector("[data-passkey-name]").textContent : "";
           var next = window.prompt("Rename passkey", current || "");
           if (next === null) return;
           next = next.trim();
           if (!next) return;
+          ren.disabled = true;
           fetch(pkBase.replace("__ID__", encodeURIComponent(id)), {
             method: "PATCH",
             credentials: "same-origin",
             headers: _csrfHeader(),
             body: JSON.stringify({ name: next })
-          }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); }).then(function (res) {
+          }).then(_safeJsonResp).then(function (res) {
+            ren.disabled = false;
             if (res.ok && res.data.ok) {
               renderPasskeys(res.data.passkeys || []);
               showStatus("Passkey renamed.");
             } else {
               showStatus((res.data && res.data.error) || "Could not rename passkey.");
             }
-          }).catch(function () { showStatus("Could not rename passkey."); });
+          }).catch(function () {
+            ren.disabled = false;
+            showStatus("Could not rename passkey.");
+          });
           return;
         }
         var del = event.target.closest("[data-passkey-delete]");
         if (del) {
           var delId = del.getAttribute("data-passkey-delete");
           if (!window.confirm("Remove this passkey? You can still sign in with your password or another passkey.")) return;
+          del.disabled = true;
           fetch(pkBase.replace("__ID__", encodeURIComponent(delId)), {
             method: "DELETE",
             credentials: "same-origin",
             headers: _csrfHeader()
-          }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); }).then(function (res) {
+          }).then(_safeJsonResp).then(function (res) {
+            del.disabled = false;
             if (res.ok && res.data.ok) {
               renderPasskeys(res.data.passkeys || []);
               showStatus("Passkey removed.");
             } else {
               showStatus((res.data && res.data.error) || "Could not remove passkey.");
             }
-          }).catch(function () { showStatus("Could not remove passkey."); });
+          }).catch(function () {
+            del.disabled = false;
+            showStatus("Could not remove passkey.");
+          });
         }
       });
     }
@@ -3661,7 +3862,7 @@
           method: "DELETE",
           credentials: "same-origin",
           headers: _csrfHeader()
-        }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); }).then(function (res) {
+        }).then(_safeJsonResp).then(function (res) {
           if (res.ok && res.data.ok) {
             if (res.data.signed_out_self && res.data.redirect) {
               window.location.replace(res.data.redirect);
@@ -3689,7 +3890,7 @@
           credentials: "same-origin",
           headers: _csrfHeader(),
           body: "{}"
-        }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); }).then(function (res) {
+        }).then(_safeJsonResp).then(function (res) {
           revokeOthersBtn.disabled = false;
           if (res.ok && res.data.ok) {
             renderDevices(res.data.devices || []);

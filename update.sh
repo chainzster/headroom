@@ -29,7 +29,13 @@ if [ "$(id -u)" = "0" ]; then die "Do not run this as root."; fi
 
 # Render a unit from deploy/ for this checkout's location.
 install_unit() {
-  sed "s|%h/headroom|$APP_DIR|g" "$APP_DIR/deploy/$1" > "$UNIT_DIR/$1"
+  "$VENV_PY" - "$APP_DIR/deploy/$1" "$UNIT_DIR/$1" "$APP_DIR" <<'PY'
+import sys
+src, dst, app_dir = sys.argv[1:]
+text = open(src, encoding="utf-8").read().replace("%h/headroom", app_dir)
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
 }
 
 case "$MODE" in
@@ -54,6 +60,7 @@ case "$MODE" in
 esac
 
 mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
 cd "$APP_DIR"
 
 # Never run two updates at once (timer and a manual run).
@@ -111,6 +118,8 @@ import sys, time, urllib.request
 from headroom.config import load_config
 cfg = load_config(sys.argv[1])
 host = "127.0.0.1" if cfg.host in ("0.0.0.0", "", "::") else cfg.host
+if ":" in host and not host.startswith("["):
+    host = "[%s]" % host
 url = "http://%s:%d%s/healthz" % (host, cfg.port, cfg.base_url)
 deadline = time.time() + 300
 while time.time() < deadline:
@@ -129,7 +138,7 @@ PY
 rollback() {
   say "Update failed: $1. Going back to $(git rev-parse --short "$OLD")."
   echo "$NEW" > "$FAILED_MARK"
-  switch_to "$OLD"
+  switch_to "$OLD" || true
   systemctl --user restart headroom.service
   if wait_healthy; then
     say "Rolled back; Headroom is running the previous version."
@@ -142,7 +151,7 @@ rollback() {
 switch_to "$NEW" || rollback "could not install the new version"
 
 # Catch broken code before stopping the running version.
-"$VENV_PY" -c 'import headroom.app, headroom.monitor, headroom.storage, waitress' \
+"$VENV_PY" -c 'import headroom.app, headroom.monitor, headroom.storage, headroom.auth, headroom.push, headroom.alerts, headroom.preview, waitress' \
   || rollback "the new code does not load"
 "$VENV_PY" -m headroom --config "$CONF" --check >/dev/null \
   || rollback "'python -m headroom --check' failed"

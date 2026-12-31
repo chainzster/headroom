@@ -63,6 +63,10 @@ def _detect(configured: str, candidates: Sequence[str]) -> Optional[str]:
     return None
 
 
+class _ReadOnlyConnection(sqlite3.Connection):
+    """Connection subclass that can hold temp-copy metadata."""
+
+
 def open_readonly(path: str) -> sqlite3.Connection:
     """Open a SQLite file read-only. Caller must close the connection."""
     if not path or not os.path.isfile(path):
@@ -71,13 +75,9 @@ def open_readonly(path: str) -> sqlite3.Connection:
         return _connect_uri(path, immutable=False)
     except sqlite3.Error:
         pass
-    try:
-        return _connect_uri(path, immutable=True)
-    except sqlite3.Error:
-        pass
     copied = _copy_for_read(path)
     try:
-        conn = _connect_uri(copied, immutable=True)
+        conn = _connect_uri(copied, immutable=False)
     except sqlite3.Error as exc:
         _cleanup_copy(copied)
         raise LocalDbError("could not open %s read-only: %s" % (path, exc)) from exc
@@ -101,22 +101,38 @@ def _connect_uri(path: str, immutable: bool) -> sqlite3.Connection:
     query = "mode=ro"
     if immutable:
         query += "&immutable=1"
-    conn = sqlite3.connect("file:%s?%s" % (quoted, query), uri=True, timeout=BUSY_MS / 1000.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only=ON")
-    conn.execute("PRAGMA busy_timeout=%d" % BUSY_MS)
-    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-    return conn
+    conn = sqlite3.connect(
+        "file:%s?%s" % (quoted, query),
+        uri=True,
+        timeout=max(BUSY_MS, 2500) / 1000.0,
+        factory=_ReadOnlyConnection,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=%d" % max(BUSY_MS, 2500))
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.Error:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
 
 
 def _copy_for_read(path: str) -> str:
     folder = tempfile.mkdtemp(prefix="headroom-ro-")
     dest = os.path.join(folder, os.path.basename(path))
-    shutil.copy2(path, dest)
-    for suffix in ("-wal", "-shm"):
-        side = path + suffix
-        if os.path.isfile(side):
-            shutil.copy2(side, dest + suffix)
+    try:
+        shutil.copy2(path, dest)
+        for suffix in ("-wal", "-shm"):
+            side = path + suffix
+            if os.path.isfile(side):
+                shutil.copy2(side, dest + suffix)
+    except OSError as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise LocalDbError("could not copy %s for read-only access: %s" % (path, exc)) from exc
     return dest
 
 
@@ -301,6 +317,13 @@ def read_tautulli_history(path: str, after_id: int = 0,
         close_readonly(conn)
 
 
+def _safe_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _group_history(rows: List[Dict[str, Any]], movie_watched: int, tv_watched: int) -> List[Dict[str, Any]]:
     """One viewing can be several session rows. Keep the furthest offset."""
     grouped = {}  # type: Dict[str, Dict[str, Any]]
@@ -312,14 +335,19 @@ def _group_history(rows: List[Dict[str, Any]], movie_watched: int, tv_watched: i
             grouped[key] = dict(row)
             order.append(key)
             continue
-        if int(row.get("view_offset") or 0) >= int(current.get("view_offset") or 0):
-            kept_id = current.get("id")
+        prev_id = current.get("id")
+        prev_date = _safe_int(current.get("date"))
+        prev_duration = current.get("duration")
+        prev_watched = current.get("watched_status")
+        if _safe_int(row.get("view_offset")) >= _safe_int(current.get("view_offset")):
             grouped[key] = dict(row)
-            grouped[key]["id"] = kept_id
-        if int(row.get("date") or 0) > int(grouped[key].get("date") or 0):
-            grouped[key]["date"] = row.get("date")
-        if not grouped[key].get("duration") and row.get("duration"):
-            grouped[key]["duration"] = row.get("duration")
+            grouped[key]["id"] = prev_id
+        if prev_date > _safe_int(grouped[key].get("date")):
+            grouped[key]["date"] = prev_date
+        if not grouped[key].get("duration") and (prev_duration or row.get("duration")):
+            grouped[key]["duration"] = prev_duration or row.get("duration")
+        if grouped[key].get("watched_status") in (None, "") and prev_watched not in (None, ""):
+            grouped[key]["watched_status"] = prev_watched
     out = []
     for key in order:
         row = grouped[key]
@@ -345,7 +373,10 @@ def _fill_progress(row: Dict[str, Any], movie_watched: int, tv_watched: int) -> 
             percent = None
     if row.get("watched_status") in (None, "") and percent not in (None, ""):
         threshold = tv_watched if row.get("media_type") == "episode" else movie_watched
-        value = float(percent)
+        try:
+            value = float(percent)
+        except (TypeError, ValueError):
+            return
         if value >= threshold:
             row["watched_status"] = 1
         elif value >= 50:
@@ -450,7 +481,8 @@ def read_plex_items(path: str) -> Dict[str, Dict[str, Any]]:
                 "size": 0,
                 "guids": [],
             }
-        _attach_files(conn, items)
+        dir_cache: Dict[str, Optional[set]] = {}
+        _attach_files(conn, items, dir_cache)
         _attach_guids(conn, items)
         _attach_watch(conn, items)
         _roll_show_files(items)
@@ -462,7 +494,8 @@ def read_plex_items(path: str) -> Dict[str, Dict[str, Any]]:
         close_readonly(conn)
 
 
-def _attach_files(conn: sqlite3.Connection, items: Dict[str, Dict[str, Any]]) -> None:
+def _attach_files(conn: sqlite3.Connection, items: Dict[str, Dict[str, Any]],
+                  dir_cache: Optional[Dict[str, Optional[set]]] = None) -> None:
     if not (_has_table(conn, "media_items") and _has_table(conn, "media_parts")):
         return
     media_cols = _columns(conn, "media_items")
@@ -499,7 +532,7 @@ def _attach_files(conn: sqlite3.Connection, items: Dict[str, Dict[str, Any]]) ->
         marked_deleted = (_plex_deleted(item.get("deleted_at"))
                           or _plex_deleted(raw["media_deleted"])
                           or _plex_deleted(raw["part_deleted"]))
-        if path and not _plex_file_present(path):
+        if path and not file_present(path, dir_cache):
             continue
         if marked_deleted and not path:
             continue
@@ -541,7 +574,7 @@ def reset_file_cache() -> None:
         _FILE_CACHE.clear()
 
 
-def file_present(path: str) -> bool:
+def file_present(path: str, cache: Optional[Dict[str, Optional[set]]] = None) -> bool:
     """False when the folder is here and the file is gone.
 
     A path whose folder is not on this machine may be a mapped library path,
@@ -552,13 +585,24 @@ def file_present(path: str) -> bool:
     folder = os.path.dirname(path)
     if not folder:
         return True
-    with _FILE_LOCK:
-        if folder not in _FILE_CACHE:
+    if cache is not None:
+        if folder not in cache:
             try:
-                _FILE_CACHE[folder] = set(os.listdir(folder))
+                cache[folder] = set(os.listdir(folder))
             except OSError:
-                _FILE_CACHE[folder] = None
-        names = _FILE_CACHE[folder]
+                cache[folder] = None
+        names = cache[folder]
+    else:
+        with _FILE_LOCK:
+            names = _FILE_CACHE.get(folder, ...)
+        if names is ...:
+            try:
+                listing = set(os.listdir(folder))
+            except OSError:
+                listing = None
+            with _FILE_LOCK:
+                _FILE_CACHE[folder] = listing
+            names = listing
     if names is None:
         return True
     return os.path.basename(path) in names
@@ -620,11 +664,21 @@ def _keep_files_on_disk(items: Dict[str, Dict[str, Any]]) -> None:
         files = list(item.get("files") or [])
         if not files:
             continue
-        sized = existing_bytes(files)
-        if sized is None:
+        visible = False
+        total = 0
+        kept = []
+        for path in files:
+            size = disk_file_bytes(str(path))
+            if size is None:
+                continue
+            visible = True
+            total += size
+            if size > 0:
+                kept.append(str(path))
+        if not visible:
             continue
-        item["files"] = present_files(files)
-        item["size"] = sized
+        item["files"] = kept
+        item["size"] = total
 
 
 def _remember_guid(item: Dict[str, Any], value: Any) -> None:
@@ -842,35 +896,72 @@ def _roll_watch(items: Dict[str, Dict[str, Any]]) -> None:
         if item.get("metadata_type") not in (2, "2", "show"):
             continue
         own = item.get("watch") or _empty_watch()
-        view_count = int(own.get("view_count") or 0)
-        view_rows = int(own.get("view_rows") or 0)
+        view_count = _safe_int(own.get("view_count"))
+        view_rows = _safe_int(own.get("view_rows"))
         last = own.get("last_viewed_at")
+        accounts_by_name = {}  # type: Dict[str, Dict[str, Any]]
+
+        def _merge_accounts(acct_list) -> None:
+            if isinstance(acct_list, dict):
+                acct_iter = [{"name": k, **v} for k, v in acct_list.items() if isinstance(v, dict)]
+            elif isinstance(acct_list, list):
+                acct_iter = [a for a in acct_list if isinstance(a, dict)]
+            else:
+                return
+            for acct in acct_iter:
+                acct_name = str(acct.get("name") or "")
+                if not acct_name:
+                    continue
+                prev = accounts_by_name.get(acct_name) or {}
+                prev_last = _safe_int(prev.get("last_viewed_at"))
+                cur_last = _safe_int(acct.get("last_viewed_at"))
+                merged_last = max(prev_last, cur_last) or None
+                accounts_by_name[acct_name] = {
+                    "name": acct_name,
+                    "view_count": _safe_int(prev.get("view_count")) + _safe_int(acct.get("view_count")),
+                    "view_rows": _safe_int(prev.get("view_rows")) + _safe_int(acct.get("view_rows")),
+                    "last_viewed_at": merged_last,
+                }
+
+        _merge_accounts(own.get("accounts"))
         seasons = {}
         rolled_count = 0
         rolled_rows = 0
         rolled_last = None
-        for season in by_parent.get(item["rating_key"], []):
-            season_count = int((season.get("watch") or {}).get("view_count") or 0)
-            season_rows = int((season.get("watch") or {}).get("view_rows") or 0)
-            season_last = (season.get("watch") or {}).get("last_viewed_at")
+        for season in by_parent.get(str(item.get("rating_key") or item.get("id") or ""), []):
+            s_watch = season.get("watch") or {}
+            season_count = _safe_int(s_watch.get("view_count"))
+            season_rows = _safe_int(s_watch.get("view_rows"))
+            season_last = s_watch.get("last_viewed_at")
+            _merge_accounts(s_watch.get("accounts"))
             number = season.get("index")
-            for episode in by_parent.get(season["rating_key"], []):
-                season_count += int((episode.get("watch") or {}).get("view_count") or 0)
-                season_rows += int((episode.get("watch") or {}).get("view_rows") or 0)
-                seen = (episode.get("watch") or {}).get("last_viewed_at")
-                if seen and (season_last is None or int(seen) > int(season_last)):
-                    season_last = int(seen)
+            for episode in by_parent.get(str(season.get("rating_key") or season.get("id") or ""), []):
+                e_watch = episode.get("watch") or {}
+                season_count += _safe_int(e_watch.get("view_count"))
+                season_rows += _safe_int(e_watch.get("view_rows"))
+                seen = e_watch.get("last_viewed_at")
+                if seen and (season_last is None or _safe_int(seen) > _safe_int(season_last)):
+                    season_last = _safe_int(seen)
+                _merge_accounts(e_watch.get("accounts"))
             if number not in (None, "", 0, "0"):
-                seasons[str(int(number))] = _watch_from(season_count, season_rows, season_last)
+                try:
+                    seasons[str(int(number))] = _watch_from(season_count, season_rows, season_last)
+                except (TypeError, ValueError):
+                    pass
             rolled_count += season_count
             rolled_rows += season_rows
-            if season_last and (rolled_last is None or int(season_last) > int(rolled_last)):
-                rolled_last = int(season_last)
-        if view_count + view_rows <= 0:
-            view_count, view_rows = rolled_count, rolled_rows
-        if rolled_last and (last is None or int(rolled_last) > int(last)):
-            last = int(rolled_last)
-        item["watch"] = _watch_from(view_count, view_rows, last)
+            if season_last and (rolled_last is None or _safe_int(season_last) > _safe_int(rolled_last)):
+                rolled_last = _safe_int(season_last)
+        if rolled_count > view_count:
+            view_count = rolled_count
+        if rolled_rows > view_rows:
+            view_rows = rolled_rows
+        if rolled_last and (last is None or _safe_int(rolled_last) > _safe_int(last)):
+            last = _safe_int(rolled_last)
+        merged_watch = _watch_from(view_count, view_rows, last)
+        if accounts_by_name:
+            merged_watch["accounts"] = list(accounts_by_name.values())
+        item["watch"] = merged_watch
         item["season_watch"] = seasons
 
 
@@ -887,21 +978,32 @@ def _roll_show_files(items: Dict[str, Dict[str, Any]]) -> None:
             continue
         stack = list(by_parent.get(item["rating_key"], []))
         seen = set()
+        seen_files = set(item.get("files") or [])
+        ep_duration = 0
         while stack:
             child = stack.pop()
             if child["rating_key"] in seen:
                 continue
             seen.add(child["rating_key"])
-            item["files"].extend(child.get("files") or [])
-            item["size"] += int(child.get("size") or 0)
+            child_files = child.get("files") or []
+            added_new = False
+            for fpath in child_files:
+                if fpath not in seen_files:
+                    seen_files.add(fpath)
+                    item["files"].append(fpath)
+                    added_new = True
+            if added_new or not child_files:
+                item["size"] += _safe_int(child.get("size"))
             if child.get("metadata_type") in (4, "4", "episode"):
                 child_duration = item_duration(child.get("duration"))
                 if child_duration:
-                    item["duration"] = item_duration(item.get("duration")) + child_duration
+                    ep_duration += child_duration
             child_added = _as_int(child.get("added_at"))
-            if child_added and (not item.get("file_added") or child_added < int(item["file_added"])):
+            if child_added and (not item.get("file_added") or child_added < _safe_int(item["file_added"])):
                 item["file_added"] = child_added
             stack.extend(by_parent.get(child["rating_key"], []))
+        if ep_duration > 0:
+            item["duration"] = ep_duration
 
 
 def item_duration(value: Any) -> int:

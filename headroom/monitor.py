@@ -31,6 +31,7 @@ class Monitor:
         self._stop = threading.Event()
         self._poll_lock = threading.Lock()
         self._scan_lock = threading.Lock()
+        self._scan_proc = None
         self._threads = []
 
     # -- quota --------------------------------------------------------------
@@ -66,11 +67,12 @@ class Monitor:
                 log.info("Quota storage recovered")
             self.storage_error = None
             self._maybe_snapshot()
-            try:
-                from . import alerts
-                alerts.evaluate_space(self.cfg, self.store, reading)
-            except Exception:
-                log.exception("Free-space alert check failed")
+        # Run alert push delivery outside _poll_lock so /api/rescan is never blocked by slow endpoints.
+        try:
+            from . import alerts
+            alerts.evaluate_space(self.cfg, self.store, reading)
+        except Exception:
+            log.exception("Free-space alert check failed")
 
     def _maybe_snapshot(self) -> None:
         """Snapshots are written by the hourly library job."""
@@ -138,22 +140,23 @@ class Monitor:
         try:
             tr = self._transmission()
             snap = tr["snapshot"]
-            try:
-                os.nice(19)
-            except OSError:
-                pass
             previous = None
             try:
                 previous = self.store.scan_previous()
             except Exception:
                 previous = None
+            def _set_proc(proc):
+                with self._scan_lock:
+                    self._scan_proc = proc
+
             result = scan(self.cfg.scan_path, self.cfg.exclude, self.cfg.scan_timeout,
                           self.cfg.scan_depth,
                           watch=sorted(snap.download_dirs) if snap else [],
                           junk=self._junk_patterns(),
                           top_files=self.cfg.largest_files,
                           dup_min=self.cfg.duplicate_min_mb * 1024 * 1024,
-                          previous=previous)
+                          previous=previous,
+                          on_proc=_set_proc)
             report = build_report(result, tr, library.library_guard(self.cfg, self.store))
             report["videos"] = result.get("videos") or []
             report["mtimes"] = result.get("mtimes") or {}
@@ -175,7 +178,8 @@ class Monitor:
             self.scan_error = "Unexpected error: %s" % exc
             log.exception("Unexpected error during directory scan")
         finally:
-            self.scanning = False
+            with self._scan_lock:
+                self.scanning = False
 
     def _scan_loop(self) -> None:
         # Skip the start-up scan if a recent one exists (e.g. after a restart).
@@ -205,10 +209,6 @@ class Monitor:
         last_incomplete = 0.0
         while not self._stop.is_set():
             try:
-                try:
-                    os.nice(19)
-                except OSError:
-                    pass
                 if library.daily_due(self.cfg, self.store):
                     library.sync(self.cfg, self.store, full=True)
                 elif library.hourly_due(self.cfg, self.store):
@@ -243,19 +243,29 @@ class Monitor:
     # -- lifecycle ----------------------------------------------------------
 
     def start(self) -> None:
-        targets = [self._poll_loop]
-        if library.source_of(self.cfg) == "live":
-            targets.append(self._library_loop)
-            targets.append(self._swap_loop)
-        if self.cfg.scan_enabled:
-            targets.append(self._scan_loop)
-        for target in targets:
-            t = threading.Thread(target=target, name=target.__name__, daemon=True)
-            t.start()
-            self._threads.append(t)
+        with self._scan_lock:
+            if self._threads:
+                return
+            targets = [self._poll_loop]
+            if library.source_of(self.cfg) == "live":
+                targets.append(self._library_loop)
+                targets.append(self._swap_loop)
+            if self.cfg.scan_enabled:
+                targets.append(self._scan_loop)
+            for target in targets:
+                t = threading.Thread(target=target, name=target.__name__, daemon=True)
+                t.start()
+                self._threads.append(t)
 
     def stop(self) -> None:
         self._stop.set()
+        with self._scan_lock:
+            proc = self._scan_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     def status(self) -> Dict:
         return {

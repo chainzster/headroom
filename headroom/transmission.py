@@ -11,10 +11,14 @@ import base64
 import json
 import os
 import re
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Union
+
+from .redact import scrub, scrub_url
 
 SETTINGS_CANDIDATES = (
     "~/.config/transmission-daemon/settings.json",
@@ -38,10 +42,13 @@ def detect_url(candidates=SETTINGS_CANDIDATES) -> Optional[str]:
         port = settings.get("rpc-port")
         if not port:
             continue
-        bind = settings.get("rpc-bind-address") or "127.0.0.1"
+        bind = str(settings.get("rpc-bind-address") or "127.0.0.1").strip()
         if bind in ("0.0.0.0", "::", ""):
             bind = "127.0.0.1"
-        base = "/" + (settings.get("rpc-url") or "/transmission/").strip("/") + "/"
+        if ":" in bind and not bind.startswith("["):
+            bind = "[%s]" % bind
+        rpc_url = (settings.get("rpc-url") or "/transmission/").strip("/")
+        base = "/%s/" % rpc_url if rpc_url else "/"
         return "http://%s:%d%srpc" % (bind, int(port), base)
     return None
 
@@ -52,19 +59,28 @@ class Client:
         self.url = url
         self.timeout = timeout
         self.session_id = ""
+        self._lock = threading.Lock()
         self.auth = None
+        self._secrets = tuple(s for s in (password,) if s)
         if username or password:
             token = base64.b64encode(("%s:%s" % (username, password)).encode()).decode()
             self.auth = "Basic " + token
+            self._secrets = self._secrets + (token, self.auth)
 
     def call(self, method: str, arguments: Optional[Dict] = None) -> Dict:
+        scheme = urllib.parse.urlsplit(self.url).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise TransmissionError("Invalid Transmission URL scheme (only http and https are allowed)")
+        safe_url = scrub_url(self.url, self._secrets)
         body = json.dumps({"method": method, "arguments": arguments or {}}).encode()
         # The first request (and any after a daemon restart) is answered with
         # 409 and a session id to repeat the request with.
         for _ in range(2):
+            with self._lock:
+                session_id = self.session_id
             req = urllib.request.Request(self.url, data=body, method="POST")
             req.add_header("Content-Type", "application/json")
-            req.add_header("X-Transmission-Session-Id", self.session_id)
+            req.add_header("X-Transmission-Session-Id", session_id)
             if self.auth:
                 req.add_header("Authorization", self.auth)
             try:
@@ -73,7 +89,8 @@ class Client:
                 break
             except urllib.error.HTTPError as exc:
                 if exc.code == 409 and exc.headers.get("X-Transmission-Session-Id"):
-                    self.session_id = exc.headers["X-Transmission-Session-Id"]
+                    with self._lock:
+                        self.session_id = exc.headers["X-Transmission-Session-Id"]
                     continue
                 if exc.code == 401:
                     raise TransmissionError("Transmission rejected the username or password")
@@ -81,17 +98,19 @@ class Client:
             except (urllib.error.URLError, OSError) as exc:
                 reason = getattr(exc, "reason", exc)
                 raise TransmissionError("Could not reach Transmission at %s: %s"
-                                        % (self.url, reason))
+                                        % (safe_url, scrub(str(reason), self._secrets)))
             except ValueError:
                 raise TransmissionError("Transmission sent a reply that is not JSON")
         else:
             raise TransmissionError("Transmission kept rejecting the session id")
         if data.get("result") != "success":
-            raise TransmissionError("Transmission: %s" % data.get("result"))
+            raise TransmissionError("Transmission: %s" % scrub(str(data.get("result")), self._secrets))
         return data.get("arguments") or {}
 
 
 def _norm(path: str) -> str:
+    if not path:
+        return ""
     return os.path.realpath(os.path.expanduser(path))
 
 
@@ -113,17 +132,24 @@ def snapshot(client: Client, extra_dirs: List[str] = ()) -> Snapshot:
     incomplete = None
     if session.get("incomplete-dir-enabled") and session.get("incomplete-dir"):
         incomplete = _norm(session["incomplete-dir"])
-        snap.download_dirs.add(incomplete)
+        if incomplete:
+            snap.download_dirs.add(incomplete)
     if session.get("download-dir"):
-        snap.download_dirs.add(_norm(session["download-dir"]))
+        dd = _norm(session["download-dir"])
+        if dd:
+            snap.download_dirs.add(dd)
     for d in extra_dirs:
-        snap.download_dirs.add(_norm(d))
+        nd = _norm(d)
+        if nd:
+            snap.download_dirs.add(nd)
 
     for t in torrents:
         name, ddir = t.get("name"), t.get("downloadDir")
         if not name or not ddir:
             continue
         ddir = _norm(ddir)
+        if not ddir:
+            continue
         snap.download_dirs.add(ddir)
         for base in filter(None, (ddir, incomplete)):
             # Incomplete files carry a .part suffix when rename-partial-files is on.
@@ -140,24 +166,30 @@ def list_torrents(client: Client) -> List[Dict]:
     for torrent in data.get("torrents") or []:
         folder = _norm(torrent.get("downloadDir") or "")
         paths = []
+        file_paths = []
         name = torrent.get("name") or ""
         if folder and name:
-            paths.append(os.path.join(folder, name))
+            paths.append(_norm(os.path.join(folder, name)))
         for item in torrent.get("files") or []:
             rel = item.get("name") or ""
             if folder and rel:
-                paths.append(_norm(os.path.join(folder, rel)))
+                full = _norm(os.path.join(folder, rel))
+                if full:
+                    paths.append(full)
+                    file_paths.append(full)
         out.append({
             "id": torrent.get("id"),
             "hash": (torrent.get("hashString") or "").lower(),
             "name": name,
+            "download_dir": folder,
             "paths": paths,
+            "files": file_paths,
         })
     return out
 
 
-def remove_torrents(client: Client, ids: List[int], delete_data: bool = True) -> None:
-    """Remove torrents and, by default, their local data."""
+def remove_torrents(client: Client, ids: List[Union[int, str]], delete_data: bool = True) -> None:
+    """Remove torrents (by hashString or id) and, by default, their local data."""
     if not ids:
         return
     client.call("torrent-remove", {"ids": list(ids), "delete-local-data": bool(delete_data)})
@@ -192,12 +224,25 @@ def without_library(items: List[Dict], guard: Optional[Dict] = None,
         return items
     if not (guard.get("paths") or guard.get("inodes")):
         return list(items)
-    paths = [_absolute(path) for path in guard.get("paths") or [] if path]
+    lib_set = {_absolute(path) for path in guard.get("paths") or [] if path}
+    lib_set.discard("")
     inodes = set(guard.get("inodes") or [])
+
+    def _in_lib(candidate: str) -> bool:
+        cur = candidate
+        while cur:
+            if cur in lib_set:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return False
+
     kept = []
     for item in items:
         path = _absolute(item.get("path") or "", root)
-        if any(path == lib or path.startswith(lib + os.sep) for lib in paths if lib):
+        if path and _in_lib(path):
             continue
         if _library_share(path, inodes) >= 0.95:
             continue
