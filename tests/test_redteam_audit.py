@@ -450,3 +450,44 @@ def test_concurrent_advance_swap_and_fixes_job_exception_recovery(tmp_path):
     assert status["results"][0]["status"] == "Failed"
     assert "boom" in status["results"][0]["detail"]
     store.close()
+
+
+def test_replace_public_status_strips_internal_blobs_and_overview_caps_entries(tmp_path):
+    raw = {
+        "jobs": {
+            "season-151-5": {
+                "state": "downloading",
+                "title": "For All Mankind S5",
+                "message": "Importing",
+                "downloads": {"a": {"tried_guids": ["x" * 1000]}},
+                "tried": {"b": ["y" * 500]},
+                "guid": "z" * 500,
+                "season_imports": ["/a", "/b"],
+                "removed_downloads": ["/c"],
+                "import_pending": {"command_id": 123, "sources": [{"path": "/a"}]},
+                "current_bytes": 1000,
+                "saved_bytes": 500,
+                "download_status": {"progress": 50},
+            }
+        },
+        "queued": 0,
+        "completed": 0,
+    }
+    slim = replace.public_status(raw)
+    job = slim["jobs"]["season-151-5"]
+    assert job["state"] == "downloading"
+    assert job["import_pending"] is True
+    assert job["download_status"] == {"progress": 50}
+    for key in ("downloads", "tried", "guid", "season_imports", "removed_downloads"):
+        assert key not in job
+    # Original payload is not mutated
+    assert "downloads" in raw["jobs"]["season-151-5"]
+
+    import json, re
+    app, _cfg, _store, _mon = _make_app(tmp_path, auth=False)
+    html = app.test_client().get("/headroom/?_full=1").data.decode("utf-8")
+    m = re.search(r'<script type="application/json" id="entries-data">(.*?)</script>', html, re.S)
+    assert m is not None
+    entries = json.loads(m.group(1))
+    assert len(entries) <= 20
+

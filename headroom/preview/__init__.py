@@ -1034,8 +1034,8 @@ def api_replace_status():
         return jsonify({"jobs": {}})
     _mode, error = _prepare()
     if error:
-        return jsonify({"error": error, "jobs": replace.status(_cfg(), _store()).get("jobs") or {}}), 502
-    return jsonify(replace.status(_cfg(), _store()))
+        return jsonify({"error": error, "jobs": replace.public_status(replace.status(_cfg(), _store())).get("jobs") or {}}), 502
+    return jsonify(replace.public_status(replace.status(_cfg(), _store())))
 
 
 @bp.route("/api/library/item-detail")

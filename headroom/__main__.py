@@ -101,10 +101,15 @@ def main(argv=None) -> int:
 
     def _shutdown(signum, frame):
         shutdown_sig.append(signum)
-        try:
-            server.close()
-        except Exception:
-            pass
+
+        def _close():
+            try:
+                server.close()
+            except Exception:
+                pass
+
+        import threading
+        threading.Thread(target=_close, name="headroom-shutdown", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
@@ -114,6 +119,10 @@ def main(argv=None) -> int:
              cfg.host, cfg.port, cfg.base_url)
     try:
         server.run()
+    except OSError as exc:
+        import errno
+        if not (shutdown_sig and exc.errno == errno.EBADF):
+            raise
     finally:
         if shutdown_sig:
             log.info("Received signal %s, shutting down", shutdown_sig[0])

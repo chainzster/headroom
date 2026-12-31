@@ -530,6 +530,8 @@ def maybe_ui_refresh(cfg: Config, store) -> None:
 def _ui_job(cfg: Config, store) -> None:
     try:
         sync(cfg, store, full=False)
+    except LibraryError as exc:
+        log.warning("Library refresh after opening the UI failed: %s", exc)
     except Exception:
         log.exception("Library refresh after opening the UI failed")
 

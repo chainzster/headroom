@@ -12,7 +12,7 @@ PAGE = 500
 
 
 class Tautulli:
-    def __init__(self, url: str, api_key: str, timeout: float = 20):
+    def __init__(self, url: str, api_key: str, timeout: float = 30):
         self.url = url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout

@@ -172,8 +172,11 @@ class Monitor:
                 library.start_warm(self.cfg, self.store)
             log.info("Directory scan finished in %.1fs", time.time() - started)
         except ScanError as exc:
-            self.scan_error = str(exc)
-            log.error("Directory scan failed: %s", exc)
+            if self._stop.is_set():
+                log.info("Directory scan stopped during shutdown")
+            else:
+                self.scan_error = str(exc)
+                log.error("Directory scan failed: %s", exc)
         except Exception as exc:
             self.scan_error = "Unexpected error: %s" % exc
             log.exception("Unexpected error during directory scan")

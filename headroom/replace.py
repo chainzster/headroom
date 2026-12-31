@@ -2188,6 +2188,36 @@ def status(cfg: Config, store) -> Dict[str, Any]:
             "completed": sum(1 for job in displayed.values() if swap_done(job))}
 
 
+_INTERNAL_JOB_FIELDS = frozenset({
+    "downloads",
+    "tried",
+    "guid",
+    "season_imports",
+    "removed_downloads",
+    "episode_releases",
+    "episode_ids",
+    "episode_file_ids",
+    "grabbed_episode_ids",
+    "replaced_episode_ids",
+})
+
+
+def public_status(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip internal tracking blobs from replace.status() before sending to browsers."""
+    raw_jobs = payload.get("jobs") or {}
+    clean_jobs: Dict[str, Dict[str, Any]] = {}
+    for item_id, job in raw_jobs.items():
+        if not isinstance(job, dict):
+            continue
+        slim = {k: v for k, v in job.items() if k not in _INTERNAL_JOB_FIELDS}
+        if "import_pending" in slim:
+            slim["import_pending"] = bool(slim["import_pending"])
+        clean_jobs[item_id] = slim
+    out = dict(payload)
+    out["jobs"] = clean_jobs
+    return out
+
+
 def check_background(cfg: Config, store) -> None:
     """Advance queued swaps and downloads even when no browser is open."""
     if store is None:
