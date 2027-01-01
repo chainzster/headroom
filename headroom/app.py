@@ -59,6 +59,46 @@ def level_for(percent: Optional[float], cfg: Config) -> str:
     return "ok"
 
 
+def _quick_nav_counts(cfg: Config, store: Store, monitor: Monitor) -> tuple[int, int]:
+    """Return (fixes_count, activity_count) quickly without loading full library payloads."""
+    fixes_count = 0
+    activity_count = 0
+    try:
+        from . import activity, fixes
+        from .preview import model
+
+        mode = library.source_of(cfg)
+        if mode != "live":
+            found = fixes.apply_user_state(
+                fixes.fixture_fixes(),
+                set(fixes._FIXTURE_RESOLVED),
+                dict(fixes._FIXTURE_MATCHES),
+                dict(fixes._FIXTURE_IGNORED),
+            )
+            fixes_count = int(found.get("fixable") or 0)
+        else:
+            view = model._RUNTIME.get("view")
+            raw_fixes = view.get("library_fixes") if isinstance(view, dict) else None
+            if raw_fixes:
+                meta = store.library_meta() or {} if store is not None else {}
+                synced_at = int(meta.get("synced_at") or 0)
+                resolved: set[str] = set()
+                matches: dict = {}
+                ignored: dict = {}
+                if store is not None:
+                    res_map = store.fix_resolved()
+                    resolved = {k for k, v in res_map.items() if int(v or 0) >= synced_at}
+                    matches = store.fix_matches()
+                    ignored = store.fix_ignored()
+                found = fixes.apply_user_state(raw_fixes, resolved, matches, ignored)
+                fixes_count = int(found.get("fixable") or 0)
+        snap = activity.snapshot(cfg, store, monitor, mode=mode, state="ready")
+        activity_count = int(snap.get("in_progress_count") or 0)
+    except Exception:
+        log.debug("Could not compute loading shell badge counts", exc_info=True)
+    return fixes_count, activity_count
+
+
 def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
     app = Flask(__name__)
     app.config["JSON_SORT_KEYS"] = False
@@ -123,8 +163,11 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
         if not navigation and not accepts_html:
             return None
         from flask import render_template
+        fixes_count, activity_count = _quick_nav_counts(cfg, store, monitor)
         return render_template("preview/loading.html", loading_title=page[0],
-                               loading_kind=page[1], initial_skeleton=True)
+                               loading_kind=page[1], initial_skeleton=True,
+                               loading_fixes_count=fixes_count,
+                               loading_activity_count=activity_count)
 
     @app.after_request
     def no_cache(resp):

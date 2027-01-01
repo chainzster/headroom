@@ -371,6 +371,70 @@
     var bar = $("[data-nav-progress]");
     var timer = null;
     var prevCurrent = null;
+    var prevSection = null;
+    var activeController = null;
+    var navSeq = 0;
+    var lastUrlKey = location.pathname + location.search;
+
+    function appRoot() {
+      return (document.body.getAttribute("data-sw-scope") || "/").replace(/\/$/, "");
+    }
+    function relPath(url) {
+      var root = appRoot();
+      var p = url.pathname;
+      if (root && p.indexOf(root) === 0) p = p.slice(root.length);
+      return p || "/";
+    }
+    function canSoftNavigate(url) {
+      if (!window.fetch || !window.DOMParser || !window.history || !window.history.pushState) return false;
+      if (url.origin !== location.origin) return false;
+      var p = relPath(url);
+      if (/^\/(api|art|static|avatar|login|logout|export)(\/|$)/.test(p)) return false;
+      if (p === "/manifest.webmanifest" || p === "/sw.js") return false;
+      if (url.searchParams.get("_full") === "1") return false;
+      return true;
+    }
+    function targetNavLink(url) {
+      var p = relPath(url);
+      var key = "/";
+      if (p === "/" || p === "") key = "/";
+      else if (p.indexOf("/reclaim") === 0 || p.indexOf("/oversized") === 0) key = "/reclaim";
+      else if (p.indexOf("/fixes") === 0) key = "/fixes";
+      else if (p.indexOf("/activity") === 0) key = "/activity";
+      else if (p.indexOf("/storage") === 0) key = window.matchMedia && window.matchMedia("(max-width: 859px)").matches ? "/settings" : "/storage";
+      else if (p.indexOf("/settings") === 0 || p.indexOf("/more") === 0) key = "/settings";
+      var root = appRoot();
+      var links = $$(".nav-list a[href]");
+      for (var i = 0; i < links.length; i++) {
+        var lp = relPath(new URL(links[i].href, location.href));
+        if (lp === key) return links[i];
+      }
+      return links.filter(function (el) {
+        return el.getAttribute("href") === (root + key);
+      })[0] || null;
+    }
+    function setOptimisticNav(link) {
+      if (!prevCurrent && !prevSection) {
+        prevCurrent = $(".nav-list a[aria-current='page']");
+        prevSection = $(".nav-list a.is-section-active");
+      }
+      $$(".nav-list a[aria-current]").forEach(function (el) { el.removeAttribute("aria-current"); });
+      $$(".nav-list a.is-section-active").forEach(function (el) { el.classList.remove("is-section-active"); });
+      if (link) {
+        link.setAttribute("aria-current", "page");
+        link.classList.add("is-section-active");
+      }
+    }
+    function restoreNav() {
+      if (prevCurrent || prevSection) {
+        $$(".nav-list a[aria-current]").forEach(function (el) { el.removeAttribute("aria-current"); });
+        $$(".nav-list a.is-section-active").forEach(function (el) { el.classList.remove("is-section-active"); });
+        if (prevCurrent) prevCurrent.setAttribute("aria-current", "page");
+        if (prevSection) prevSection.classList.add("is-section-active");
+        prevCurrent = null;
+        prevSection = null;
+      }
+    }
     function showBar(url) {
       if (!bar) return;
       bar.hidden = false;
@@ -379,8 +443,7 @@
       var sk = $("[data-skeleton]");
       if (sk) {
         if (url) {
-          var root = (document.body.getAttribute("data-sw-scope") || "/").replace(/\/$/, "");
-          var path = url.pathname.slice(root.length) || "/";
+          var path = relPath(url);
           var charts = path === "/" || path === "/storage";
           $$("[data-sk-charts]", sk).forEach(function (node) { node.hidden = !charts; });
         }
@@ -391,17 +454,96 @@
     }
     function hideBar() {
       clearTimeout(timer);
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
       if (!bar) return;
       bar.hidden = true;
       document.documentElement.classList.remove("is-navigating");
       var sk = $("[data-skeleton]");
       if (sk) sk.hidden = true;
-      if (prevCurrent) {
-        $$(".nav-list a[aria-current]").forEach(function (el) { el.removeAttribute("aria-current"); });
-        prevCurrent.setAttribute("aria-current", "page");
-        prevCurrent = null;
-      }
+      restoreNav();
       $$("a.is-pressed").forEach(function (a) { a.classList.remove("is-pressed"); });
+    }
+    function softNavigate(targetHref, push) {
+      var seq = ++navSeq;
+      if (activeController) activeController.abort();
+      var controller = window.AbortController ? new AbortController() : null;
+      activeController = controller;
+      var targetUrl;
+      try { targetUrl = new URL(targetHref, location.href); } catch (err) { location.assign(targetHref); return; }
+      fetch(targetUrl.href, {
+        credentials: "same-origin",
+        headers: { "X-Headroom-Page": "1", "Accept": "text/html" },
+        signal: controller ? controller.signal : undefined
+      }).then(function (response) {
+        if (seq !== navSeq) return null;
+        if (response.redirected) {
+          var rUrl = new URL(response.url, location.href);
+          if (!canSoftNavigate(rUrl)) {
+            location.replace(response.url);
+            return null;
+          }
+          targetUrl = rUrl;
+        }
+        if (response.status === 401 || response.status === 403) {
+          location.reload();
+          return null;
+        }
+        if (!response.ok) {
+          location.assign(targetUrl.href);
+          return null;
+        }
+        return response.text();
+      }).then(function (html) {
+        if (html === null || seq !== navSeq) return;
+        var parsed = new DOMParser().parseFromString(html, "text/html");
+        var external = Array.prototype.slice.call(parsed.querySelectorAll("script[src]"));
+        var links = Array.prototype.slice.call(parsed.querySelectorAll('link[rel="stylesheet"]'));
+        var waits = links.map(function (link) {
+          return fetch(link.getAttribute("href"), { credentials: "same-origin" }).then(function () { return null; }).catch(function () { return null; });
+        }).concat(external.map(function (script) {
+          return fetch(script.getAttribute("src"), { credentials: "same-origin" }).then(function (r) {
+            if (!r.ok) throw new Error("Couldn’t load the page script.");
+            return r.text();
+          });
+        }));
+        return Promise.all(waits).then(function (results) {
+          if (seq !== navSeq) return;
+          external.forEach(function (script, index) {
+            var code = results[links.length + index];
+            script.removeAttribute("src");
+            script.removeAttribute("defer");
+            script.removeAttribute("async");
+            script.textContent = code.replace(/<\/script/gi, "<\\/script");
+          });
+          swapPollStopped = true;
+          clearTimeout(swapPollTimer);
+          clearTimeout(activityPollTimer);
+          activeController = null;
+          prevCurrent = null;
+          prevSection = null;
+          if (push && (targetUrl.pathname + targetUrl.search + targetUrl.hash) !== (location.pathname + location.search + location.hash)) {
+            history.pushState(null, "", targetUrl.href);
+          }
+          lastUrlKey = location.pathname + location.search;
+          document.open();
+          document.write("<!doctype html>" + parsed.documentElement.outerHTML);
+          document.close();
+          if (location.hash) {
+            try {
+              var target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+              if (target) target.scrollIntoView();
+            } catch (err) {}
+          } else {
+            window.scrollTo(0, 0);
+          }
+        });
+      }).catch(function (err) {
+        if (seq !== navSeq || (err && err.name === "AbortError")) return;
+        location.assign(targetHref);
+      });
     }
     document.addEventListener("click", function (ev) {
       if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
@@ -415,12 +557,32 @@
       if (url.pathname === location.pathname && url.search === location.search) return;
       a.classList.add("is-pressed");
       if (a.closest && a.closest(".nav-list")) {
-        prevCurrent = $(".nav-list a[aria-current='page']");
-        $$(".nav-list a[aria-current]").forEach(function (el) { el.removeAttribute("aria-current"); });
-        a.setAttribute("aria-current", "page");
+        setOptimisticNav(a);
+      } else {
+        setOptimisticNav(targetNavLink(url));
+      }
+      if (canSoftNavigate(url)) {
+        ev.preventDefault();
+        showBar(url);
+        softNavigate(url.href, true);
+        return;
       }
       showBar(url);
     }, false);
+    window.addEventListener("popstate", function () {
+      var nextKey = location.pathname + location.search;
+      if (nextKey === lastUrlKey) return;
+      lastUrlKey = nextKey;
+      var url;
+      try { url = new URL(location.href); } catch (err) { return; }
+      if (!canSoftNavigate(url)) {
+        location.reload();
+        return;
+      }
+      setOptimisticNav(targetNavLink(url));
+      showBar(url);
+      softNavigate(location.href, false);
+    });
     window.addEventListener("pageshow", hideBar);
     document.addEventListener("submit", function (ev) {
       if (!ev.defaultPrevented && ev.target.tagName === "FORM") showBar(null);

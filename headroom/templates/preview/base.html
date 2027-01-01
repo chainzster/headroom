@@ -58,7 +58,7 @@
           </a>
         </li>
         <li class="nav-reclaim{% if active == 'reclaim' or reclaim_sub %} is-open{% endif %}">
-          <a href="{{ url_for('preview.reclaim') }}"{% if active == 'reclaim' and not reclaim_sub %} aria-current="page"{% endif %}>
+          <a href="{{ url_for('preview.reclaim') }}"{% if active == 'reclaim' %} class="is-section-active"{% endif %}{% if active == 'reclaim' and not reclaim_sub %} aria-current="page"{% endif %}>
             {{ icon('reclaim') }}<span>Reclaim</span>
           </a>
           {% if active == 'reclaim' or reclaim_sub %}

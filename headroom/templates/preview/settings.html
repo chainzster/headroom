@@ -1,37 +1,63 @@
 {% extends "preview/base.html" %}
-{% from "preview/_macros.html" import icon, page_head, refresh_control, theme_choices %}
+{% from "preview/_macros.html" import icon, page_head, theme_choices %}
 {% block title %}Settings{% endblock %}
 
 {% block content %}
-{{ page_head('Settings', 'Key users count more. A title they watched has a lower Deletability, and a watch in the last 90 days stays protected.') }}
+{{ page_head('Settings', 'Alerts, preferences, and account.') }}
 
-<div class="phone-settings-only">
-  <section class="card">
-    <ul class="group">
-      <li>
-        <a class="row" href="{{ url_for('preview.storage') }}">
-          <span class="tile tile-plain">{{ icon('storage') }}</span>
-          <span class="row-text"><span class="row-title">Files</span></span>
-          {{ icon('chevron', 'row-chevron') }}
-        </a>
-      </li>
-    </ul>
-  </section>
-  <section class="card more-tools">
-    {{ refresh_control(sync) }}
-    <p class="phone-more-label">Appearance</p>
-    {{ theme_choices() }}
-    {% if auth_enabled %}
-    <button type="button" class="nav-control more-sign-out" data-sign-out data-logout-url="{{ url_for('api_auth_logout') }}">
-      {{ icon('logout') }}<span>Sign out</span>
-    </button>
-    {% endif %}
-  </section>
-</div>
+<section class="card settings-card" data-notify
+         data-push="{{ url_for('preview.api_push') }}"
+         data-subscribe="{{ url_for('preview.api_push_subscribe') }}"
+         data-unsubscribe="{{ url_for('preview.api_push_unsubscribe') }}"
+         data-test="{{ url_for('preview.api_push_test') }}"
+         data-prefs="{{ url_for('preview.api_push_prefs') }}">
+  <div class="settings-card-head">
+    <span class="tile tile-notify" aria-hidden="true">{{ icon('bell') }}</span>
+    <div class="settings-card-head-text">
+      <h2 class="card-title">Notifications</h2>
+      <p class="card-sub">Alerts for this device. Headroom stays quiet unless free space, a refresh, or a download needs you.</p>
+    </div>
+  </div>
+  <p class="notify-hint" data-notify-hint hidden>On iPhone, add Headroom to the Home Screen, then open it from there to turn on notifications.</p>
+  <p class="notify-state" data-notify-state>Notifications are off on this device.</p>
+  <div class="notify-actions">
+    <button type="button" class="btn btn-primary" data-notify-enable>Enable</button>
+    <button type="button" class="btn" data-notify-test hidden>Send test</button>
+  </div>
+  <ul class="group notify-devices" data-notify-devices>
+    {% for device in notify_devices %}
+    <li class="row">
+      <span class="auth-icon" aria-hidden="true">{{ icon('device') }}</span>
+      <span class="row-text"><span class="row-title">{{ device.label }}</span><span class="row-sub">On</span></span>
+      <button type="button" class="btn btn-quiet" data-notify-remove="{{ device.id }}">Remove</button>
+    </li>
+    {% endfor %}
+  </ul>
+  {% if notify_saved %}<p class="save-note" role="status">Saved.</p>{% endif %}
+  <form method="post" class="settings-form" data-notify-form>
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+    <input type="hidden" name="notify_prefs" value="1">
+    <div class="settings-inset">
+      <label class="notify-toggle"><input type="checkbox" name="getting_full"{% if notify.getting_full %} checked{% endif %}><span>Getting full</span></label>
+      <label class="notify-level"><span>Getting full at</span><span class="notify-level-input"><input type="number" name="getting_full_percent" min="1" max="98" step="1" value="{{ notify.getting_full_percent|round|int }}"><span>% used</span></span></label>
+      <label class="notify-toggle"><input type="checkbox" name="nearly_full"{% if notify.nearly_full %} checked{% endif %}><span>Nearly full</span></label>
+      <label class="notify-level"><span>Nearly full at</span><span class="notify-level-input"><input type="number" name="nearly_full_percent" min="2" max="99" step="1" value="{{ notify.nearly_full_percent|round|int }}"><span>% used</span></span></label>
+      <label class="notify-toggle"><input type="checkbox" name="sync"{% if notify.sync %} checked{% endif %}><span>Sync problem</span></label>
+      <label class="notify-toggle"><input type="checkbox" name="stuck"{% if notify.stuck %} checked{% endif %}><span>Stuck download</span></label>
+    </div>
+    <button type="submit" class="btn">Save alerts</button>
+  </form>
+  <div class="notify-preview" data-notify-preview>
+    <p class="notify-preview-app">Headroom</p>
+    <p class="notify-preview-title">Seedbox is getting full</p>
+    <p class="notify-preview-body">120 GB free (94% used)</p>
+  </div>
+</section>
 
-<section class="card">
+<section class="card settings-card">
   <details class="settings-disclose" data-key-users-disclose>
     <summary class="settings-disclose-head">
+      <span class="tile tile-users" aria-hidden="true">{{ icon('users') }}</span>
       <span class="settings-disclose-text">
         <h2 class="card-title">Key users</h2>
         <span class="settings-disclose-summary" data-key-users-summary>{% if key_users %}{{ key_users|sort|join(', ') }}{% else %}None selected{% endif %}</span>
@@ -39,7 +65,7 @@
       {{ icon('chevron', 'disclosure') }}
     </summary>
     <div class="settings-disclose-body">
-      <p class="card-sub">Pick the people whose plays should weigh more. The list comes from Plex and Tautulli.</p>
+      <p class="card-sub">Key users count more. A title they watched has a lower Deletability, and a watch in the last 90 days stays protected. Pick the people whose plays should weigh more from Plex and Tautulli.</p>
       <form method="post" class="settings-form">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         {% if users %}
@@ -63,48 +89,44 @@
   {% if saved %}<p class="save-note" role="status">Saved.</p>{% endif %}
 </section>
 
-<section class="card" data-notify
-         data-push="{{ url_for('preview.api_push') }}"
-         data-subscribe="{{ url_for('preview.api_push_subscribe') }}"
-         data-unsubscribe="{{ url_for('preview.api_push_unsubscribe') }}"
-         data-test="{{ url_for('preview.api_push_test') }}"
-         data-prefs="{{ url_for('preview.api_push_prefs') }}">
-  <h2 class="card-title">Notifications</h2>
-  <p class="card-sub">Alerts for this device. Headroom stays quiet unless free space, a refresh, or a download needs you.</p>
-  <p class="notify-hint" data-notify-hint hidden>On iPhone, add Headroom to the Home Screen, then open it from there to turn on notifications.</p>
-  <p class="notify-state" data-notify-state>Notifications are off on this device.</p>
-  <div class="notify-actions">
-    <button type="button" class="btn btn-primary" data-notify-enable>Enable</button>
-    <button type="button" class="btn" data-notify-test hidden>Send test</button>
-  </div>
-  <ul class="group notify-devices" data-notify-devices>
-    {% for device in notify_devices %}
-    <li class="row">
-      <span class="row-text"><span class="row-title">{{ device.label }}</span><span class="row-sub">On</span></span>
-      <button type="button" class="btn btn-quiet" data-notify-remove="{{ device.id }}">Remove</button>
-    </li>
-    {% endfor %}
-  </ul>
-  {% if notify_saved %}<p class="save-note" role="status">Saved.</p>{% endif %}
-  <form method="post" class="settings-form" data-notify-form>
-    <input type="hidden" name="csrf" value="{{ csrf_token }}">
-    <input type="hidden" name="notify_prefs" value="1">
-    <label class="notify-toggle"><input type="checkbox" name="getting_full"{% if notify.getting_full %} checked{% endif %}> Getting full</label>
-    <label class="notify-level">Getting full at <input type="number" name="getting_full_percent" min="1" max="98" step="1" value="{{ notify.getting_full_percent|round|int }}">% used</label>
-    <label class="notify-toggle"><input type="checkbox" name="nearly_full"{% if notify.nearly_full %} checked{% endif %}> Nearly full</label>
-    <label class="notify-level">Nearly full at <input type="number" name="nearly_full_percent" min="2" max="99" step="1" value="{{ notify.nearly_full_percent|round|int }}">% used</label>
-    <label class="notify-toggle"><input type="checkbox" name="sync"{% if notify.sync %} checked{% endif %}> Sync problem</label>
-    <label class="notify-toggle"><input type="checkbox" name="stuck"{% if notify.stuck %} checked{% endif %}> Stuck download</label>
-    <button type="submit" class="btn">Save alerts</button>
-  </form>
-  <div class="notify-preview" data-notify-preview>
-    <p class="notify-preview-app">Headroom</p>
-    <p class="notify-preview-title">Seedbox is getting full</p>
-    <p class="notify-preview-body">120 GB free (94% used)</p>
+<section class="card settings-card phone-settings-only">
+  <div class="settings-stack">
+    <div class="settings-stack-block">
+      <div class="settings-card-head">
+        <span class="tile tile-appearance" aria-hidden="true">{{ icon('appearance') }}</span>
+        <div class="settings-card-head-text">
+          <h2 class="card-title">Appearance</h2>
+          <p class="card-sub">Light, dark, or match device.</p>
+        </div>
+      </div>
+      {{ theme_choices() }}
+    </div>
+    <div class="settings-stack-block settings-stack-sep">
+      {% if sync.live %}
+      <button type="button" class="row settings-nav-row" data-refresh data-url="{{ url_for('preview.api_refresh') }}"
+              aria-label="Refresh library. {{ sync.label }}"{% if not sync.can_refresh %} disabled{% endif %}>
+        <span class="tile tile-refresh" aria-hidden="true">{{ icon('refresh') }}</span>
+        <span class="row-text">
+          <span class="row-title nav-refresh-label">Refresh</span>
+          <span class="row-sub nav-refresh-status">{{ sync.label }}</span>
+        </span>
+        {{ icon('chevron', 'row-chevron') }}
+      </button>
+      {% else %}
+      <button type="button" class="row settings-nav-row" data-refresh-sample aria-label="Refresh library">
+        <span class="tile tile-refresh" aria-hidden="true">{{ icon('refresh') }}</span>
+        <span class="row-text">
+          <span class="row-title nav-refresh-label">Refresh</span>
+          <span class="row-sub nav-refresh-status">Sample data</span>
+        </span>
+        {{ icon('chevron', 'row-chevron') }}
+      </button>
+      {% endif %}
+    </div>
   </div>
 </section>
 
-<section class="card" data-auth-settings
+<section class="card settings-card" data-auth-settings
          data-register-options="{{ url_for('api_auth_passkey_register_options') }}"
          data-register-verify="{{ url_for('api_auth_passkey_register_verify') }}"
          data-passkeys-base="{{ url_for('api_auth_passkey_item', passkey_id='__ID__') }}"
@@ -112,24 +134,30 @@
          data-revoke-others="{{ url_for('api_auth_devices_revoke_others') }}"
          data-logout="{{ url_for('api_auth_logout') }}"
          data-default-passkey-name="{{ default_passkey_name }}">
-  <div class="card-head">
-    <h2 class="card-title">Sign-in</h2>
+  <div class="card-head settings-card-head">
+    <span class="tile tile-auth" aria-hidden="true">{{ icon('shield') }}</span>
+    <div class="settings-card-head-text">
+      <h2 class="card-title">Sign-in</h2>
+      {% if auth_enabled %}
+      <p class="card-sub">Passkeys sign you in with Face ID, Touch ID, or your device passcode. Your password remains as a fallback.</p>
+      {% endif %}
+    </div>
     {% if auth_enabled %}
     <button type="button" class="btn btn-quiet btn-small" data-sign-out data-logout-url="{{ url_for('api_auth_logout') }}">Sign out</button>
     {% endif %}
   </div>
   {% if auth_enabled %}
-  <p class="card-sub">Passkeys sign you in with Face ID, Touch ID, or your device passcode. Your password remains as a fallback.</p>
   <p class="auth-status" data-auth-status role="status" hidden></p>
 
   <div class="auth-block">
     <div class="auth-subhead">
-      <h3>Passkeys</h3>
+      <h3>{{ icon('key') }}<span>Passkeys</span></h3>
       <button type="button" class="btn btn-primary btn-small" data-passkey-add>Add passkey</button>
     </div>
     <ul class="group auth-list" data-passkey-list{% if not auth_passkeys %} hidden{% endif %}>
       {% for pk in auth_passkeys %}
       <li class="row auth-row" data-passkey-row="{{ pk.id }}">
+        <span class="auth-icon" aria-hidden="true">{{ icon('key') }}</span>
         <span class="row-text">
           <span class="row-title" data-passkey-name>{{ pk.name }}</span>
           <span class="row-sub">Added {{ pk.created_label }} · {{ pk.last_used_label }}</span>
@@ -146,12 +174,13 @@
 
   <div class="auth-block">
     <div class="auth-subhead">
-      <h3>Signed-in devices</h3>
+      <h3>{{ icon('device') }}<span>Signed-in devices</span></h3>
       <button type="button" class="btn btn-quiet btn-small" data-devices-revoke-others{% if (auth_devices|length) <= (1 if current_device_id else 0) %} hidden{% endif %}>Sign out everywhere else</button>
     </div>
     <ul class="group auth-list" data-device-list{% if not auth_devices %} hidden{% endif %}>
       {% for dev in auth_devices %}
       <li class="row auth-row" data-device-row="{{ dev.id }}">
+        <span class="auth-icon" aria-hidden="true">{{ icon('device') }}</span>
         <span class="row-text">
           <span class="row-title">{{ dev.name }}{% if dev.current %} <span class="auth-badge">This device</span>{% endif %}</span>
           <span class="row-sub">Last seen {{ dev.last_seen_label }}{% if dev.ip %} · {{ dev.ip }}{% endif %}</span>
@@ -168,4 +197,27 @@
   <p class="card-sub">Sign-in is off. Set <code>username</code> and <code>password_hash</code> under <code>[auth]</code> in <code>config.ini</code> to turn on passkeys and device sign-in.</p>
   {% endif %}
 </section>
+
+<section class="card settings-card phone-settings-only settings-link-card">
+  <a class="row settings-nav-row" href="{{ url_for('preview.storage') }}">
+    <span class="tile tile-files" aria-hidden="true">{{ icon('storage') }}</span>
+    <span class="row-text">
+      <span class="row-title">Files</span>
+      <span class="row-sub">Browse folders and disk usage</span>
+    </span>
+    {{ icon('chevron', 'row-chevron') }}
+  </a>
+</section>
+
+{% if auth_enabled %}
+<section class="card settings-card phone-settings-only settings-link-card">
+  <button type="button" class="row settings-nav-row settings-signout-row" data-sign-out data-logout-url="{{ url_for('api_auth_logout') }}">
+    <span class="tile tile-danger" aria-hidden="true">{{ icon('logout') }}</span>
+    <span class="row-text">
+      <span class="row-title">Sign out</span>
+      <span class="row-sub">End this session on this device</span>
+    </span>
+  </button>
+</section>
+{% endif %}
 {% endblock %}
