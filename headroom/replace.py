@@ -388,7 +388,7 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict) 
 _UPGRADE_REJECTION = re.compile(
     r"^(?:"
     r"existing file meets cutoff\b"
-    r"|existing file and the (?:quality|language) profile does not allow upgrades\b"
+    r"|existing (?:movie |episode )?file(?: on disk)? and (?:the )?(?:quality|language) profile\b.*?\bdoes not allow upgrades\b"
     r"|existing (?:movie |episode )?file(?: on disk)? is of equal or higher (?:preference|quality)\b"
     r"|not an upgrade for existing (?:movie |episode )?file\b"
     r")",
@@ -485,9 +485,10 @@ _GOOD_AUDIO_RE = re.compile(
 _TEN_BIT_RE = re.compile(r"(?:^|[^a-z0-9])(?:10[- .]?bits?|hi10p?|main10)(?:[^a-z0-9]|$)", re.IGNORECASE)
 _JUNK_RELEASE_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:"
-    r"cam|hdcam|camrip|ts|hdts|telesync|telecine|workprint|wp|screener|dvdscr|bdscr|r5"
+    r"cam|hdcam|camrip|ts|hdts|telesync|telecine|workprint|wp|screener|dvdscr|bdscr|predvd|r5"
     r"|line[- .]?audio|mic[- .]?audio|clean[- .]?audio|md[- .]?audio"
     r"|korsub|hardcoded|hc[- .]?subs?|1xbet"
+    r"|rifeai|60fps|30fps|ai[- .]?upscale|anaglyph"
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )

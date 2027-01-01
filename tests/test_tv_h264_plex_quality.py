@@ -388,10 +388,19 @@ def test_junk_release_blocks_line_audio_and_cam_without_blocking_movie_titled_ca
         assert replace._junk_release({"title": "Predator.Badlands.2025.V2.1080p.WEB-DL.LINE.AUDIO.H264-AOC"}) is True
         assert replace._junk_release({"title": "Predator.Badlands.2025.1080p.HDTS.x265-Group"}) is True
         assert replace._junk_release({"title": "Predator.Badlands.2025.1080p.WEB-DL.KORSUB.x265-Group"}) is True
+        assert replace._junk_release({"title": "The.Odyssey.2026.IMAX.1080p.30FPS.RIFEAI.H265.DDP5.1"}) is True
+        assert replace._junk_release({"title": "Predator.Badlands.2025.HQ.PreDVD.1080p.x264"}) is True
         assert replace._junk_release({"title": "Predator.Badlands.2025.1080p.AMZN.WEB-DL.DDP5.1.H265-NTb"}) is False
     finally:
         replace._LANGUAGE_CONTEXT.reset(tok2)
 
+    assert replace._blocking_rejections({
+        "rejected": True,
+        "rejections": [
+            "Existing file and the Quality profile does not allow upgrades",
+            "Existing file on disk and Quality Profile 'HD-1080p' does not allow upgrades",
+        ],
+    }) == []
     assert replace._release_group("Juror.2.2024.1080p.WEBRip.x265.AAC-V3SP4EV3R.mkv") == "v3sp4ev3r"
 
 
