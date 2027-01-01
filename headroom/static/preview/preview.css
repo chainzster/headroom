@@ -833,6 +833,7 @@ button.dir:hover .dir-name { color: var(--accent); }
   .nav-desktop-only { display: none; }
   .nav-phone-only { display: block; }
   .phone-settings-only { display: grid; gap: var(--space-4); }
+  [data-auth-settings] .card-head [data-sign-out] { display: none; }
   .nav-label-full { display: none; }
   .nav-label-short { display: inline; }
   .nav-list li { flex: 1; }
@@ -995,6 +996,9 @@ button.dir:hover .dir-name { color: var(--accent); }
 .look-item > .row { min-width: 0; }
 .partial-row .row-value, .look-row .row-value { white-space: nowrap; }
 .look-row:not(:has(.check)) { grid-template-columns: minmax(0, 1fr) auto; }
+.partial-row.has-art { grid-template-columns: auto auto minmax(0, 1fr) auto; }
+.look-row.has-art { grid-template-columns: auto auto minmax(0, 1fr) auto auto; }
+.look-row.has-tile:not(:has(.check)) { grid-template-columns: auto minmax(0, 1fr) auto; }
 .item-title { overflow-wrap: normal; word-break: normal; }
 .file-details { padding: 0 var(--space-4) var(--space-3); }
 .file-details dl { display: grid; gap: 6px; margin: var(--space-2) 0; }
@@ -1134,7 +1138,9 @@ button.dir:hover .dir-name { color: var(--accent); }
   .look-row.has-art .art { grid-column: 2; grid-row: 1 / span 2; flex: none; }
   .look-row.has-art .row-text { grid-column: 3; grid-row: 1 / span 2; }
   .look-row.has-art .row-value { grid-column: 4; grid-row: 1; align-self: end; }
-  .look-row.has-art .btn { grid-column: 4; grid-row: 2; justify-self: end; align-self: start; }
+  .look-row.has-art .item-size { min-height: 0; padding: 0; }
+  .look-row.has-art .btn { grid-column: 4; grid-row: 2; justify-self: end; align-self: start; margin: 0; }
+  .look-row.has-art .poster, .partial-row.has-art .poster { width: 40px; height: 60px; }
   .look-row.has-tile:not(:has(.check)) {
     grid-template-columns: 34px minmax(0, 1fr) auto;
     align-items: center;
@@ -1833,6 +1839,14 @@ li[data-id] > [data-replace-pending][hidden] { display: none !important; }
     white-space: normal;
     overflow-wrap: anywhere;
   }
+  .look-row .item-text, .partial-row .item-text {
+    display: flex; flex-direction: column; align-items: stretch; gap: 2px;
+  }
+  .look-row .item-meta, .partial-row .item-meta {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px;
+    padding-top: 0; white-space: normal;
+  }
+  .look-row .save-about { white-space: normal; }
   .big-item .compare-legend, .save-about {
     white-space: normal;
     overflow-wrap: anywhere;
