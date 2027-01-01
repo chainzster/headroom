@@ -445,12 +445,15 @@ _LANGUAGES = {
 }
 _LANGUAGE_CONTEXT: ContextVar = ContextVar("headroom_release_languages", default=None)
 
+_SITE_TLD = r"(?:com|org|net|to|tv|me|mx|cc|info|io|se|co|ws|biz|in|xyz|gg|bz|lt|su|ru|pw|sx|st|ag|sh|pro|club|site|top)"
 _SITE_PREFIX = re.compile(
     r"^\s*(?:"
-    r"[\[(]?(?:www\.|https?://)?[a-z0-9][a-z0-9-]*\."
-    r"(?:com|org|net|to|tv|me|mx|cc|info|io|se|co|ws|biz|in|xyz)(?![a-z0-9])"
-    r"|[\[][^\]]+[\]]"
+    r"[\[(]?(?:www\.|https?://)[a-z0-9-]+(?:\.[a-z0-9-]+)*\." + _SITE_TLD + r"(?![a-z0-9])[\])]?"
     r"|www\."
+    r"|[\[][^\]]+[\]]"
+    r"|\([a-z0-9][a-z0-9-]*\." + _SITE_TLD + r"\)"
+    r"|[a-z0-9][a-z0-9-]*\.(?:com|org|net|info|biz|xyz|mx|cc|ws|gg|bz|lt)(?=\s*[-–—:|_]|\s+)"
+    r"|[a-z0-9][a-z0-9-]*\.(?:to|tv|me|io|se|co|in)(?=\s*[-–—:|_])"
     r"|(?:yts|yify|rarbg|ettv|eztv|tgx|torrentgalaxy|1337x|limetorrents|uindex|scenetime)(?![a-z0-9])"
     r")",
     re.IGNORECASE,
@@ -468,7 +471,12 @@ _MICRO_GROUPS = {
 }
 _MIN_HEALTHY_MBPS = {2160: 6.5, 1080: 2.2, 720: 1.2, 480: 0.7}
 _GOOD_AUDIO_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:atmos|truehd|dts(?:[- .]?hd)?|ddp|dd\+|e[- .]?ac[- .]?3|ac[- .]?3|dd[- .]?5[- .]?1|dd[- .]?7[- .]?1|flac)(?:[^a-z0-9]|$)",
+    r"(?:^|[^a-z0-9])(?:"
+    r"atmos|truehd|flac"
+    r"|dts(?:[- .]?hd)?(?:[- .]?ma)?"
+    r"|(?:ddp|dd\+|e[- .]?ac[- .]?3|ac[- .]?3)(?:[- .]?[1-7][. _]?[01])?"
+    r"|dd[- .]?[257][. _]?[01]"
+    r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
 _GROUP_TAIL_RE = re.compile(r"-([a-z0-9.]+)(?:\s*\[[^\]]+\])*(?:\.(?:mkv|mp4|avi))?$", re.IGNORECASE)

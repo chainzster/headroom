@@ -335,3 +335,41 @@ def test_quality_ranking_prefers_healthy_webdl_atmos_over_micro_webrip_and_keeps
     # Words like "Bone" or "Lama" inside a movie title must not trigger micro-group demotion.
     assert replace._release_group("The.Bone.Collector.1999.1080p.WEB-DL.DDP5.1.H265-NTb") == "ntb"
     assert replace._release_group("The.Lama.2024.1080p.WEBRip.x265-BONE") == "bone"
+
+
+def test_audio_tier_and_site_prefix_matching():
+    for title in (
+        "Show.S02.1080p.AMZN.WEBRip.DDP5.1.HEVC-Vyndros",
+        "Show.S02.1080p.WEB-DL.DDP2.0.H265-NTb",
+        "Movie.2024.1080p.WEB-DL.DD+5.1.x265-FLUX",
+        "Movie.1966.1080p.BluRayRip.EAC3.5.1.x265-Lootera",
+        "Movie.1966.1080p.BluRay.DD 5 1.x265",
+        "Movie.2020.1080p.BluRay.DTS-HD.MA.5.1.x265-QxR",
+        "Movie.2024.1080p.NF.WEB-DL.Atmos.HEVC-Saon",
+        "Movie.2020.2160p.Remux.TrueHD.7.1.HEVC-FraMeSToR",
+    ):
+        assert replace._audio_tier({"title": title}) == 0, title
+
+    for title in (
+        "Movie.2024.1080p.WEBRip.AAC5.1.x265-Rapta",
+        "Movie.2024.1080p.WEBRip.AAC.x265-YTS",
+        "Movie.2024.1080p.WEB-DL.x265-Group",
+    ):
+        assert replace._audio_tier({"title": title}) == 1, title
+
+    for title in (
+        "Paddington.in.Peru.2024.1080p.WEBRip.10Bit.DDP5.1.x265-Asiimov",
+        "Lost.in.Space.S01.1080p.WEB-DL.DDP5.1.H265-NTb",
+        "Back.to.the.Future.1985.1080p.BluRay.x265-QxR",
+        "Take.Me.Home.Tonight.2011.1080p.WEB-DL.DD5.1.x265",
+    ):
+        assert replace._site_prefixed({"title": title}) is False, title
+
+    for title in (
+        "www.UIndex.org - First Film 2018 1080p x265-NTb",
+        "UIndex.org - First Film 2018 1080p x265-NTb",
+        "1337x.to - First Film 2018 1080p x265-NTb",
+        "[TorrentGalaxy] First Film 2018 1080p x265-NTb",
+    ):
+        assert replace._site_prefixed({"title": title}) is True, title
+
