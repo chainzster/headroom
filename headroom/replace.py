@@ -113,9 +113,20 @@ def _release_hdr(release: Dict) -> bool:
     return "HDR" in text or "DV" in text or "DOVI" in text
 
 
+def _res_matches(res: int, current_res: int, allow_upgrade_res: bool = False) -> bool:
+    if not current_res:
+        return True
+    if not res:
+        return False
+    if allow_upgrade_res and current_res < 1080:
+        return current_res < res <= 1080
+    return res == current_res
+
+
 def _candidate(release: Dict, current_bytes: int, current_res: int,
                min_save: Optional[int] = None, expected: Optional[int] = None,
-               hdr: bool = False, swap: bool = False) -> Optional[Dict]:
+               hdr: bool = False, swap: bool = False,
+               allow_upgrade_res: bool = False) -> Optional[Dict]:
     size = int(release.get("size") or 0)
     if size <= 0 or current_bytes <= 0:
         return None
@@ -129,7 +140,7 @@ def _candidate(release: Dict, current_bytes: int, current_res: int,
             return None
         if expected and size > int(expected * 1.25):
             return None
-        if current_res and (not res or res != current_res):
+        if not _res_matches(res, current_res, allow_upgrade_res):
             return None
         if hdr and not _release_hdr(release):
             return None
@@ -565,7 +576,7 @@ def _release_preference(row: Dict) -> tuple:
 
 def _accept(release: Dict, current: int, current_res: int, efficient: bool,
             target: Optional[int], expected: Optional[int] = None, hdr: bool = False,
-            swap: bool = False) -> Optional[Dict]:
+            swap: bool = False, allow_upgrade_res: bool = False) -> Optional[Dict]:
     if _blocking_rejections(release) or _release_language_problem(release):
         return None
     stall_context = _STALL_SEARCH.get()
@@ -578,24 +589,40 @@ def _accept(release: Dict, current: int, current_res: int, efficient: bool,
         actual_res = _swap_resolution_rank(
             (((release.get("quality") or {}).get("quality")) or {}).get("resolution")
             or release.get("qualityName") or release.get("title"))
-        if current_res and actual_res != current_res:
+        if not _res_matches(actual_res, current_res, allow_upgrade_res):
             return None
         if not _codec_ok(release, True):
             # Keep a substantially smaller copy as a last resort, clearly marked.
-            if diag is not None:
+            if diag is not None and not allow_upgrade_res:
                 fallback = _candidate(release, current, current_res, None, None, hdr, False)
                 if fallback and fallback.get("guid") and fallback.get("indexer_id") is not None:
                     fallback["fallback"] = True
                     diag["fallback"].append(fallback)
             return None
-        modern = _candidate(release, current, current_res, 1, None, hdr, False)
+        modern = _candidate(release, current, current_res, 1, None, hdr, False, allow_upgrade_res=allow_upgrade_res)
         if modern and modern.get("guid") and modern.get("indexer_id") is not None:
             return modern
         return None
-    row = _candidate(release, current, current_res, target, expected, hdr, swap)
+    row = _candidate(release, current, current_res, target, expected, hdr, swap, allow_upgrade_res=allow_upgrade_res)
     if row and row.get("guid") and row.get("indexer_id") is not None:
         return row
     return None
+
+
+def _accept_releases(raw: List[Dict], current: int, current_res: int, efficient: bool,
+                     target: Optional[int], expected: Optional[int] = None, hdr: bool = False,
+                     swap: bool = False, upgrade_expected: Optional[int] = None) -> List[Dict]:
+    found = [row for row in (
+        _accept(item, current, current_res, efficient, target, expected, hdr, swap, allow_upgrade_res=False)
+        for item in raw
+    ) if row]
+    if found or not (swap or efficient) or not (0 < current_res < 1080):
+        return found
+    exp = upgrade_expected if swap else expected
+    return [row for row in (
+        _accept(item, current, current_res, efficient, target, exp, hdr, swap, allow_upgrade_res=True)
+        for item in raw
+    ) if row]
 
 
 def _swap_basis(item_id: str) -> Optional[Dict]:
@@ -652,9 +679,13 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
                     raise
                 metadata = {}
         _set_language_context(entry, metadata, radarr)
-        return [row for row in (
-            _accept(item, current, current_res, efficient, target, expected, hdr, swap) for item in raw
-        ) if row]
+        upgrade_expected = None
+        if swap and expected:
+            runtime = int(entry.get("_runtime_min") or 0)
+            upgrade_expected = max(expected, model.oversized_expected("movie", runtime, "1080p") if runtime else 0) or None
+        return _accept_releases(
+            raw, current, current_res, efficient, target, expected, hdr, swap,
+            upgrade_expected=upgrade_expected)
     if not item_id.startswith("season-"):
         raise ReplaceError("This item cannot be replaced.")
     _prefix, series_id, season = item_id.split("-")
@@ -676,9 +707,13 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
         # Reject single-episode releases even when fullSeason is omitted.
         season_packs = [item for item in (raw_packs or []) if _is_season_pack(item)]
         packs = _record(season_packs, current, current_res)
-        found = [row for row in (
-            _accept(item, current, current_res, efficient, target, expected, hdr, swap) for item in packs
-        ) if row]
+        upgrade_expected = None
+        if swap and expected:
+            runtime = int(entry.get("_runtime_min") or 0)
+            upgrade_expected = max(expected, model.oversized_expected("tv", runtime, "1080p") if runtime else 0) or None
+        found = _accept_releases(
+            packs, current, current_res, efficient, target, expected, hdr, swap,
+            upgrade_expected=upgrade_expected)
         if found:
             for row in found:
                 row["full_season"] = True
@@ -747,9 +782,14 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
         info = episode.get("episodeFile") or {}
         file_bytes = int(info.get("size") or 0) or max(current // max(len(episodes), 1), 1)
         expected_file = _episode_expected(episode) if swap else None
+        upgrade_expected_file = None
+        if swap and expected_file:
+            media = info.get("mediaInfo") or {}
+            runtime = model.oversized_runtime_min(media.get("runTime"), episode.get("runtime"))
+            upgrade_expected_file = max(expected_file, model.oversized_expected("tv", runtime, "1080p") if runtime else 0) or None
         ep_id = int(episode["id"])
         ep_file_id = int(info["id"]) if info.get("id") is not None else None
-        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, ep_id, ep_file_id
+        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_id, ep_file_id
 
     # Sonarr can take more than a minute per episode. Search at most three
     # episodes at once, and stop if an episode has no suitable replacement.
@@ -770,16 +810,15 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
                 results = [future.result() for future in futures]
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
-        for raw, file_bytes, episode_expected, ep_id, ep_file_id in results:
+        for raw, file_bytes, episode_expected, upgrade_expected_file, ep_id, ep_file_id in results:
             _record(raw, file_bytes, current_res)
-            options = []
-            for release in raw:
-                row = _accept(release, file_bytes, current_res, efficient, None, episode_expected, hdr, swap)
-                if row:
-                    row["episode_id"] = ep_id
-                    if ep_file_id is not None:
-                        row["episode_file_id"] = ep_file_id
-                    options.append(row)
+            options = _accept_releases(
+                raw, file_bytes, current_res, efficient, None, episode_expected, hdr, swap,
+                upgrade_expected=upgrade_expected_file)
+            for row in options:
+                row["episode_id"] = ep_id
+                if ep_file_id is not None:
+                    row["episode_file_id"] = ep_file_id
             if not options:
                 return []
             options.sort(key=lambda row: (_release_preference(row), -int(row["saved_bytes"]),
@@ -1732,13 +1771,13 @@ def _size_text(value: int) -> str:
     return model.format_size(int(value or 0)).replace("\u00a0", " ")
 
 
-def _notify(cfg: Config, store, body: str, item_id: str = "") -> None:
+def _notify(cfg: Config, store, body: str, item_id: str = "", title: str = "Swap update") -> None:
     try:
         if store is None or library.source_of(cfg) != "live":
             return
         root = (cfg.base_url or "").rstrip("/")
-        push.deliver(cfg, store, {"title": "Headroom swaps", "body": body,
-                                  "url": (root + "/oversized") if root else "/oversized",
+        push.deliver(cfg, store, {"title": title or "Swap update", "body": body,
+                                  "url": (root + "/activity") if root else "/activity",
                                   "tag": "headroom-swap-" + item_id if item_id else "headroom-swap"})
     except Exception:
         pass
@@ -1924,7 +1963,8 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
         reason = found.get("message") or "No smaller release found"
         _save_bg(store, item_id, state="no_release", message=reason, notified=True,
                  can_add=bool(found.get("plex_only") and found.get("can_add")))
-        _notify(cfg, store, "%s · %s. The current file was kept." % (title, reason.rstrip(".")), item_id)
+        _notify(cfg, store, "%s · %s. The current file was kept." % (title, reason.rstrip(".")), item_id,
+                title="Swap skipped")
         return
     best = releases[0]
     _save_bg(store, item_id, state="swapping", message="Swapping…",
@@ -1965,12 +2005,14 @@ def _send_finish_notice(cfg: Config, store, item_id: str) -> None:
         new = int(job.get("new_bytes") or 0)
         saved = current - new if current and new and new < current else int(job.get("saved_bytes") or 0)
         body = "Swapped %s · saved %s" % (title, _size_text(saved))
+        notice_title = "Swap complete"
         _save_bg(store, item_id, notified=True, saved_bytes=saved,
                  message="Swapped · saved %s" % _size_text(saved))
     else:
         body = "%s · %s" % (title, job.get("message") or "The swap failed.")
+        notice_title = "Swap failed"
         _save_bg(store, item_id, notified=True)
-    _notify(cfg, store, body, item_id)
+    _notify(cfg, store, body, item_id, title=notice_title)
 
 
 def clear_stale_failures(store) -> None:

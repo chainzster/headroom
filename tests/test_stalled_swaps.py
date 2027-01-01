@@ -138,7 +138,7 @@ def e(tmp_path, monkeypatch):
     monkeypatch.setattr(library, "source_of", lambda cfg: "live")
     monkeypatch.setattr(library, "activate", lambda *a: activate())
     monkeypatch.setattr(library, "published_view", lambda *a: view)
-    monkeypatch.setattr(replace, "_notify", lambda cfg, store, body, item="": x.notices.append(body))
+    monkeypatch.setattr(replace, "_notify", lambda cfg, store, body, item="", title="": x.notices.append(body))
     monkeypatch.setattr(replace, "_grab_release", grab)
     monkeypatch.setattr(stalls, "dispatch", lambda cfg, store, item: stalls.process(cfg, store, item))
     stalls_replace = replace
