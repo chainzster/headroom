@@ -709,6 +709,7 @@ def hourly(cfg: Config, store, now: Optional[int] = None) -> Dict[str, Any]:
                 (payloads or {}).get("torrents.json"),
                 (payloads or {}).get("_torrents"),
                 plex_items, plex_sections,
+                episode_cache=episode_cache,
             )
             payloads["sonarr_episodes.json"] = _attach_plex_file_meta(episode_cache, plex_items, cfg.library_path_map)
             payloads["sonarr_files.json"] = _sonarr_files_from_cache(payloads["sonarr_episodes.json"])
@@ -924,7 +925,7 @@ def _sync(cfg: Config, store, full: bool) -> Tuple[Dict[str, Any], List[Dict], L
     payloads, movies, series = _assemble(
         cfg, store, tautulli, movies, series, movies_media, shows_media,
         users, libraries, history_done, torrents, torrent_rows, plex_items,
-        plex_sections)
+        plex_sections, episode_cache=episode_cache)
     payloads["sonarr_episodes.json"] = _attach_plex_file_meta(episode_cache, plex_items, cfg.library_path_map)
     payloads["sonarr_files.json"] = _sonarr_files_from_cache(payloads["sonarr_episodes.json"])
     return payloads, movies, series
@@ -1037,9 +1038,79 @@ def _payload_rows(payloads, name: str) -> List[Dict]:
     return list(data.get("data") or [])
 
 
+def _season_quality_from_episodes(series, plex_for_show, episode_cache) -> Dict[str, Dict[str, Any]]:
+    """Build per-season codec, resolution, quality, and H.264 totals from Sonarr episode metadata."""
+    season_quality: Dict[str, Dict[str, Any]] = {}
+    ep_cache = episode_cache or {}
+    for show in series:
+        show_media = plex_for_show.get(int(show["id"])) or {}
+        fallback_res = model.resolution_label(show_media.get("video_resolution"))
+        fallback_codec = str(show_media.get("video_codec") or "").upper()
+        by_season: Dict[int, List[Dict[str, Any]]] = {}
+        for fm in (ep_cache.get(str(show["id"])) or {}).get("file_meta") or []:
+            snum = int(fm.get("season") or 0)
+            if snum > 0:
+                by_season.setdefault(snum, []).append(fm)
+        for season in show.get("seasons") or []:
+            number = int(season.get("seasonNumber") or 0)
+            if not number:
+                continue
+            items = by_season.get(number) or []
+            if not items:
+                season_quality["season-%s-%s" % (show["id"], number)] = {
+                    "quality": ("WEB-DL %s" % fallback_res) if fallback_res else "",
+                    "codec": fallback_codec,
+                    "resolution": fallback_res,
+                }
+                continue
+            codec_bytes: Dict[str, int] = {}
+            codec_raw: Dict[str, str] = {}
+            res_bytes: Dict[str, int] = {}
+            qual_bytes: Dict[str, int] = {}
+            h264_bytes = 0
+            h264_runtime = 0
+            h264_eps = 0
+            for fm in items:
+                size = max(int(fm.get("bytes") or 0), 1)
+                raw_c = str(fm.get("codec") or "").strip()
+                fam = model.codec_family(raw_c) if raw_c else "Unknown"
+                if fam != "Unknown":
+                    codec_bytes[fam] = codec_bytes.get(fam, 0) + size
+                    codec_raw.setdefault(fam, raw_c.upper())
+                if fam == "H.264":
+                    h264_bytes += int(fm.get("bytes") or 0)
+                    h264_eps += 1
+                    h264_runtime += model.oversized_runtime_min(
+                        fm.get("runtime"), fm.get("episode_runtime"))
+                r = model.resolution_label(fm.get("resolution"))
+                if r:
+                    res_bytes[r] = res_bytes.get(r, 0) + size
+                q = str(fm.get("quality") or "").strip()
+                if q:
+                    qual_bytes[q] = qual_bytes.get(q, 0) + size
+            dominant_fam = max(codec_bytes, key=codec_bytes.get) if codec_bytes else ""
+            codec = codec_raw.get(dominant_fam, "") if dominant_fam else fallback_codec
+            res = max(res_bytes, key=res_bytes.get) if res_bytes else fallback_res
+            quality = max(qual_bytes, key=qual_bytes.get) if qual_bytes else (("WEB-DL %s" % res) if res else "")
+            entry: Dict[str, Any] = {
+                "quality": quality,
+                "codec": codec,
+                "resolution": res,
+            }
+            if h264_eps > 0:
+                entry.update({
+                    "h264_bytes": h264_bytes,
+                    "h264_runtime_min": h264_runtime,
+                    "h264_episodes": h264_eps,
+                    "total_episodes": len(items),
+                })
+            season_quality["season-%s-%s" % (show["id"], number)] = entry
+    return season_quality
+
+
 def _assemble(cfg, store, tautulli, movies, series, movies_media, shows_media,
               users, libraries, history_done, torrents=None, torrent_rows=None,
-              plex_items=None, plex_sections=None):
+              plex_items=None, plex_sections=None, episode_cache=None):
     mappings = cfg.library_path_map
     history = store.history_rows()
     budget = {"left": cfg.library_metadata_budget}
@@ -1112,19 +1183,7 @@ def _assemble(cfg, store, tautulli, movies, series, movies_media, shows_media,
                 item["grandparent_title"] = mapped
         aligned_history.append(item)
 
-    season_quality = {}
-    for show in series:
-        show_media = plex_for_show.get(int(show["id"])) or {}
-        res = model.resolution_label(show_media.get("video_resolution"))
-        for season in show.get("seasons") or []:
-            number = int(season.get("seasonNumber") or 0)
-            if not number:
-                continue
-            season_quality["season-%s-%s" % (show["id"], number)] = {
-                "quality": ("WEB-DL %s" % res) if res else "",
-                "codec": str(show_media.get("video_codec") or "").upper(),
-                "resolution": res,
-            }
+    season_quality = _season_quality_from_episodes(series, plex_for_show, episode_cache)
 
     if torrents is None or torrent_rows is None:
         torrents, torrent_rows = _torrent_flags(cfg, movies, series, store)

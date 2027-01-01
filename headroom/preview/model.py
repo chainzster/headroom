@@ -39,7 +39,7 @@ INACTIVE_DAYS = 182
 ABANDON_DAYS = 90
 PLAN_CAP_GB = 2000
 FIXTURES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
-WATCH_VERSION = 12
+WATCH_VERSION = 13
 FAVOURITE_MAX_AGE = 3 * 365 * DAY
 INCOMPLETE_MIN_BYTES = 10 * 1024 * 1024
 DEFAULT_TV_MIN = 45
@@ -1202,6 +1202,60 @@ def _notes(grace: bool, favourite: bool, inactive_only: bool, was_favourite: boo
     return notes
 
 
+def _episode_season_quality() -> Dict[str, Dict[str, Any]]:
+    """Derive per-season codec/resolution/quality/H.264 stats from cached Sonarr episode metadata."""
+    ep_cache = _optional_payload("sonarr_episodes.json", {}) or {}
+    if not isinstance(ep_cache, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for show_id, info in ep_cache.items():
+        by_season: Dict[int, List[Dict[str, Any]]] = {}
+        for fm in (info or {}).get("file_meta") or []:
+            snum = int(fm.get("season") or 0)
+            if snum > 0:
+                by_season.setdefault(snum, []).append(fm)
+        for snum, items in by_season.items():
+            codec_bytes: Dict[str, int] = {}
+            codec_raw: Dict[str, str] = {}
+            res_bytes: Dict[str, int] = {}
+            qual_bytes: Dict[str, int] = {}
+            h264_bytes = 0
+            h264_runtime = 0
+            h264_eps = 0
+            for fm in items:
+                size = max(int(fm.get("bytes") or 0), 1)
+                raw_c = str(fm.get("codec") or "").strip()
+                fam = codec_family(raw_c) if raw_c else "Unknown"
+                if fam != "Unknown":
+                    codec_bytes[fam] = codec_bytes.get(fam, 0) + size
+                    codec_raw.setdefault(fam, raw_c.upper())
+                if fam == "H.264":
+                    h264_bytes += int(fm.get("bytes") or 0)
+                    h264_eps += 1
+                    h264_runtime += oversized_runtime_min(fm.get("runtime"), fm.get("episode_runtime"))
+                r = resolution_label(fm.get("resolution"))
+                if r:
+                    res_bytes[r] = res_bytes.get(r, 0) + size
+                q = str(fm.get("quality") or "").strip()
+                if q:
+                    qual_bytes[q] = qual_bytes.get(q, 0) + size
+            dominant_fam = max(codec_bytes, key=codec_bytes.get) if codec_bytes else ""
+            row: Dict[str, Any] = {
+                "codec": codec_raw.get(dominant_fam, "") if dominant_fam else "",
+                "resolution": max(res_bytes, key=res_bytes.get) if res_bytes else "",
+                "quality": max(qual_bytes, key=qual_bytes.get) if qual_bytes else "",
+            }
+            if h264_eps > 0:
+                row.update({
+                    "h264_bytes": h264_bytes,
+                    "h264_runtime_min": h264_runtime,
+                    "h264_episodes": h264_eps,
+                    "total_episodes": len(items),
+                })
+            out["season-%s-%s" % (show_id, snum)] = row
+    return out
+
+
 def build_library() -> Dict:
     localdb.reset_file_cache()
     inactive = _inactive_names()
@@ -1210,6 +1264,7 @@ def build_library() -> Dict:
     kept = set(flags.get("kept") or [])
     no_poster = set(flags.get("no_poster") or [])
     season_quality = flags.get("season_quality") or {}
+    ep_season_quality = _episode_season_quality()
     history_incomplete = bool(flags.get("history_incomplete"))
     history = _rows("get_history.json")
     watch_payload = _watch_payload()
@@ -1462,7 +1517,14 @@ def build_library() -> Dict:
                 continue
             season_id = "season-%s-%s" % (series["id"], number)
             qinfo = season_quality.get(season_id) or {}
-            res = resolution_label(qinfo.get("resolution") or media.get("video_resolution"))
+            ep_q = ep_season_quality.get(season_id) or {}
+            res = resolution_label(qinfo.get("resolution") or ep_q.get("resolution") or media.get("video_resolution"))
+            s_codec = qinfo.get("codec") or ep_q.get("codec") or ""
+            s_quality = qinfo.get("quality") or ep_q.get("quality") or (("Web %s" % res) if res else "")
+            h264_bytes = int(qinfo.get("h264_bytes") or ep_q.get("h264_bytes") or 0)
+            h264_rt = int(qinfo.get("h264_runtime_min") or ep_q.get("h264_runtime_min") or 0)
+            h264_eps = int(qinfo.get("h264_episodes") or ep_q.get("h264_episodes") or 0)
+            total_eps = int(qinfo.get("total_episodes") or ep_q.get("total_episodes") or 0)
             s_plays = [row for row in plays if str(row.get("parent_media_index") or "") == str(number)]
             if not media.get("duration"):
                 media = dict(media)
@@ -1488,8 +1550,12 @@ def build_library() -> Dict:
                 "new": _in_grace(added, s_last), "note": "",
                 "last_watched_ts": s_last, "added_ts": added,
                 "torrent": season_id in torrents,
-                "quality": tidy_quality(qinfo.get("quality") or ("Web %s" % res)),
-                "codec": qinfo.get("codec") or "",
+                "quality": tidy_quality(s_quality),
+                "codec": s_codec,
+                "_h264_bytes": h264_bytes,
+                "_h264_runtime_min": h264_rt,
+                "_h264_episodes": h264_eps,
+                "_total_episodes": total_eps,
                 "_airing": airing, "_plays": s_count, "_resolution": res,
                 "_plex_season_duration": plex_season_duration,
                 "_media_res": media.get("video_resolution"),
@@ -1628,11 +1694,10 @@ def build_library() -> Dict:
                     else oversized_runtime_min(season.get("_plex_season_duration"))
                 ),
                 "_fallback_resolution": oversized_resolution(
-                    (season_quality.get(season["id"]) or {}).get("resolution")
-                    or season.get("_media_res"),
+                    season.get("_resolution") or season.get("_media_res"),
                     season.get("_media_width"), season.get("_media_height"), ""),
                 "summary": "",
-                "codec": (season_quality.get(season["id"]) or {}).get("codec") or "",
+                "codec": season.get("codec") or "",
                 "episodes": season["episodes"],
                 "last_watched_ts": season["last_watched_ts"],
             })
@@ -1988,6 +2053,11 @@ def _public_season(season: Dict) -> Dict:
     row["months_idle"] = season.get("months_idle") or 0
     row["_runtime_min"] = season.get("_runtime_min") or 0
     row["_resolution"] = season.get("_resolution") or ""
+    if int(season.get("_h264_episodes") or 0) > 0:
+        row["_h264_bytes"] = int(season.get("_h264_bytes") or 0)
+        row["_h264_runtime_min"] = int(season.get("_h264_runtime_min") or 0)
+        row["_h264_episodes"] = int(season.get("_h264_episodes") or 0)
+        row["_total_episodes"] = int(season.get("_total_episodes") or 0)
     return row
 
 
@@ -2785,16 +2855,24 @@ def build_look(entries: Optional[List[Dict]] = None) -> Dict[str, Any]:
                     "show_id": entry["id"],
                     "show_status": entry.get("show_status") or "",
                 }
-                if family == "H.264":
+                h264_bytes = int(season.get("_h264_bytes") or 0)
+                h264_eps = int(season.get("_h264_episodes") or 0)
+                total_eps = int(season.get("_total_episodes") or 0)
+                if family == "H.264" or (h264_bytes >= _h264_limits()[0]):
+                    h264_rt = int(season.get("_h264_runtime_min") or 0) or season.get("_runtime_min") or entry.get("_runtime_min") or 0
                     saving = _h264_saving({
-                        "bytes": season["bytes"],
-                        "_runtime_min": season.get("_runtime_min") or entry.get("_runtime_min") or 0,
+                        "bytes": h264_bytes or season["bytes"],
+                        "_runtime_min": h264_rt,
                         "_resolution": season.get("_resolution") or "",
                         "quality": quality,
                     })
                     if saving:
-                        row["saving_bytes"] = saving
-                        h264.append(row)
+                        h264_row = dict(row)
+                        if 0 < h264_eps < total_eps:
+                            h264_row["subtitle"] = "%s · %d of %d H.264" % (season_label(season["number"]), h264_eps, total_eps)
+                        h264_row["codec"] = "H.264"
+                        h264_row["saving_bytes"] = saving
+                        h264.append(h264_row)
                 sq = quality.lower()
                 if "4k" in sq or "2160" in sq or str(season.get("_resolution") or "").startswith("2160"):
                     uhd.append(row)

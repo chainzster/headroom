@@ -271,12 +271,15 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
             elif handler == "radarr" or (not handler and item["kind"] == "movie"):
                 movie_id = int(item["id"].split("-", 1)[1])
                 radarr.delete_movie(movie_id)
+                _refresh_plex_async(cfg, media_type="movie")
             elif handler == "sonarr_series" or (not handler and item["whole"]):
                 series_id = int(item["id"].split("-", 1)[1])
                 sonarr.delete_series(series_id)
+                _refresh_plex_async(cfg, media_type="show")
             else:
                 series_id = int(item["id"].split("-", 1)[1])
                 _delete_seasons(sonarr, {}, series_id, item["seasons"])
+                _refresh_plex_async(cfg, media_type="show")
             done.append(item["id"])
             if removed_any:
                 freed += int(item["bytes"])
@@ -401,13 +404,14 @@ def _safe_unlink(path: str, roots: List[str], label: str = "movie") -> Optional[
     return os.path.dirname(real)
 
 
-def _refresh_plex_async(cfg: Config, section: str) -> None:
+def _refresh_plex_async(cfg: Config, section: str = "", media_type: str = "", path: str = "") -> None:
     def _run() -> None:
         try:
             from . import fixes
             server_url, token = fixes.plex_access(cfg)
             if server_url and token:
-                plex.refresh_section(server_url, token, section)
+                plex.safe_refresh_and_empty_trash(
+                    server_url, token, media_type=media_type, folder=path, section_id=section)
         except Exception as exc:
             log.warning("Plex refresh failed after delete: %s", exc)
 

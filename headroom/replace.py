@@ -54,6 +54,8 @@ def _entry(item_id: str) -> Dict[str, Any]:
                 row["bytes"] = season.get("bytes") or 0
                 row["codec"] = season.get("codec") or entry.get("codec") or ""
                 row["quality"] = season.get("quality") or ""
+                row["_runtime_min"] = season.get("_runtime_min") or entry.get("_runtime_min") or 0
+                row["_resolution"] = season.get("_resolution") or entry.get("_resolution") or ""
                 return row
     context = _STALL_SEARCH.get()
     if context and context.get("item_id") == item_id and context.get("entry"):
@@ -176,9 +178,9 @@ def _candidate(release: Dict, current_bytes: int, current_res: int,
     }
 
 
-def _rank(rows: List[Dict]) -> List[Dict]:
-    # Clean names first, then reputable releases, then the greatest saving.
-    rows.sort(key=lambda row: (_release_preference(row), -int(row["saved_bytes"]),
+def _rank(rows: List[Dict], runtime_min: int = 0) -> List[Dict]:
+    # Clean names first, healthy bitrate and quality tiers next, then the greatest saving.
+    rows.sort(key=lambda row: (_release_preference(row, runtime_min), -int(row["saved_bytes"]),
                                -int(row["seeders"]), row["bytes"]))
     if rows:
         rows[0]["recommended"] = True
@@ -342,16 +344,17 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict) 
         if _is_timeout(exc):
             raise ReplaceError(service + " search timed out. Try again.", 504) from None
         raise ReplaceError(service + " search failed: " + str(exc), 502) from None
+    runtime_min = int(entry.get("_runtime_min") or 0)
     payload = {
         "id": item_id,
         "title": entry.get("title"),
-        "releases": _rank(found)[:12],
+        "releases": _rank(found, runtime_min)[:12],
         "plex_only": False,
         "current_bytes": current,
         "target_save": target,
     }
     if not payload["releases"] and efficient and not swap and str(item_id).startswith("movie-") and diag["fallback"]:
-        payload["releases"] = _rank(diag["fallback"])[:12]
+        payload["releases"] = _rank(diag["fallback"], runtime_min)[:12]
         payload["message"] = "No HEVC or AV1 release at the same resolution. A smaller copy in another format is available."
     if not payload["releases"]:
         payload["message"] = _no_release_reason(diag, efficient, swap)
@@ -454,11 +457,21 @@ _SITE_PREFIX = re.compile(
 )
 
 _REPUTABLE_GROUPS = {
-    "ntb", "flux", "cmrg", "framestor", "psa", "qxr", "tigole", "megusta", "sparks",
-    "geckos", "rarbg", "yts", "yts.mx", "yify", "ettv", "hallowed", "kitsune",
-    "ion10", "ninja", "tgx", "d3g", "playweb", "joy", "successfulcrab", "tayto",
+    "ntb", "flux", "cmrg", "framestor", "qxr", "tigole", "sparks",
+    "geckos", "hallowed", "kitsune", "d3g", "playweb", "joy", "successfulcrab", "tayto",
     "alsa", "bhdstudio", "ctrlhd", "don", "hifi", "lol", "rartv", "cakes", "trollhd",
+    "taoe", "sartre", "neonoir", "saon", "vyndros", "silence", "byndr",
 }
+_MICRO_GROUPS = {
+    "yts", "yts.mx", "yts.gg", "yts.bz", "yts.lt", "yify", "psa", "megusta", "ion10",
+    "rarbg", "tgx", "rapta", "lama", "bone", "pahe", "galaxyrg", "galaxytv", "ettv", "eztv",
+}
+_MIN_HEALTHY_MBPS = {2160: 6.5, 1080: 2.2, 720: 1.2, 480: 0.7}
+_GOOD_AUDIO_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:atmos|truehd|dts(?:[- .]?hd)?|ddp|dd\+|e[- .]?ac[- .]?3|ac[- .]?3|dd[- .]?5[- .]?1|dd[- .]?7[- .]?1|flac)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_GROUP_TAIL_RE = re.compile(r"-([a-z0-9.]+)(?:\s*\[[^\]]+\])*(?:\.(?:mkv|mp4|avi))?$", re.IGNORECASE)
 
 
 def _language_name(value: Any) -> str:
@@ -565,14 +578,65 @@ def _site_prefixed(row: Dict) -> bool:
     return bool(_SITE_PREFIX.search(str(row.get("title") or "")))
 
 
-def _release_preference(row: Dict) -> tuple:
+def _release_group(title: str) -> str:
+    clean = str(title or "").strip()
+    low = clean.lower()
+    if re.search(r"(?:^|[^a-z0-9])yts(?:\.[a-z]+)?(?:[^a-z0-9]|$)|yify", low):
+        return "yts"
+    match_group = _GROUP_TAIL_RE.search(clean)
+    if match_group:
+        return match_group.group(1).lower()
+    tail_micro = re.search(
+        r"[-.\s\[](psa|rapta|megusta|lama|bone|pahe)(?:[\]\s-]*)(?:\.(?:mkv|mp4|avi))?$",
+        low,
+    )
+    return tail_micro.group(1) if tail_micro else ""
+
+
+def _source_tier(row: Dict) -> int:
+    text = " ".join([str(row.get("quality") or ""), str(row.get("title") or "")]).lower()
+    if any(tok in text for tok in ("remux", "bluray", "blu-ray", "bdrip", "brrip", "web-dl", "webdl")):
+        return 0
+    if "webrip" in text or "web rip" in text:
+        return 1
+    return 2
+
+
+def _audio_tier(row: Dict) -> int:
     title = str(row.get("title") or "")
-    match_group = re.search(r"-([a-z0-9.]+)(?:\.(?:mkv|mp4|avi))?$", title.strip(), re.IGNORECASE)
-    group = match_group.group(1).lower() if match_group else ""
-    if "yts" in title.lower():
-        group = "yts"
-    reputable = group in _REPUTABLE_GROUPS
-    return (1 if _site_prefixed(row) else 0, 0 if reputable else 1)
+    low = title.lower()
+    if _GOOD_AUDIO_RE.search(title):
+        return 0
+    if re.search(r"(?:^|[^a-z0-9])6ch(?:[^a-z0-9]|$)", low) and "aac" not in low:
+        return 0
+    return 1
+
+
+def _bitrate_starved(row: Dict, runtime_min: int) -> int:
+    if runtime_min <= 0:
+        return 0
+    res = _swap_resolution_rank(row.get("resolution") or row.get("quality") or row.get("title"))
+    floor = _MIN_HEALTHY_MBPS.get(res)
+    size = int(row.get("bytes") or 0)
+    if not floor or size <= 0:
+        return 0
+    mbps = (size * 8) / (runtime_min * 60 * 1_000_000)
+    return 1 if mbps < floor else 0
+
+
+def _release_preference(row: Dict, runtime_min: int = 0) -> tuple:
+    title = str(row.get("title") or "")
+    group = _release_group(title)
+    micro = 1 if group in _MICRO_GROUPS else 0
+    reputable = 0 if group in _REPUTABLE_GROUPS else 1
+    return (
+        1 if _site_prefixed(row) else 0,
+        _bitrate_starved(row, runtime_min),
+        micro,
+        _source_tier(row),
+        _audio_tier(row),
+        reputable,
+    )
 
 def _accept(release: Dict, current: int, current_res: int, efficient: bool,
             target: Optional[int], expected: Optional[int] = None, hdr: bool = False,
@@ -774,22 +838,30 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
             ep for ep in episodes
             if match.norm_path(((ep.get("episodeFile") or {}).get("path")) or "") in wanted
         ]
+    if efficient and not swap and not stall_context:
+        episodes = [
+            ep for ep in episodes
+            if model.codec_family(
+                (((ep.get("episodeFile") or {}).get("mediaInfo")) or {}).get("videoCodec") or ""
+            ) not in ("HEVC", "AV1")
+        ]
     if not episodes:
         return []
+    bundle_current = sum(int((ep.get("episodeFile") or {}).get("size") or 0) for ep in episodes) or current
     chosen = []
 
     def episode_search(episode):
         info = episode.get("episodeFile") or {}
-        file_bytes = int(info.get("size") or 0) or max(current // max(len(episodes), 1), 1)
+        media = info.get("mediaInfo") or {}
+        ep_runtime = model.oversized_runtime_min(media.get("runTime"), episode.get("runtime"))
+        file_bytes = int(info.get("size") or 0) or max(bundle_current // max(len(episodes), 1), 1)
         expected_file = _episode_expected(episode) if swap else None
         upgrade_expected_file = None
         if swap and expected_file:
-            media = info.get("mediaInfo") or {}
-            runtime = model.oversized_runtime_min(media.get("runTime"), episode.get("runtime"))
-            upgrade_expected_file = max(expected_file, model.oversized_expected("tv", runtime, "1080p") if runtime else 0) or None
+            upgrade_expected_file = max(expected_file, model.oversized_expected("tv", ep_runtime, "1080p") if ep_runtime else 0) or None
         ep_id = int(episode["id"])
         ep_file_id = int(info["id"]) if info.get("id") is not None else None
-        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_id, ep_file_id
+        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_runtime, ep_id, ep_file_id
 
     # Sonarr can take more than a minute per episode. Search at most three
     # episodes at once, and stop if an episode has no suitable replacement.
@@ -810,7 +882,7 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
                 results = [future.result() for future in futures]
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
-        for raw, file_bytes, episode_expected, upgrade_expected_file, ep_id, ep_file_id in results:
+        for raw, file_bytes, episode_expected, upgrade_expected_file, ep_runtime, ep_id, ep_file_id in results:
             _record(raw, file_bytes, current_res)
             options = _accept_releases(
                 raw, file_bytes, current_res, efficient, None, episode_expected, hdr, swap,
@@ -821,26 +893,26 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
                     row["episode_file_id"] = ep_file_id
             if not options:
                 return []
-            options.sort(key=lambda row: (_release_preference(row), -int(row["saved_bytes"]),
+            options.sort(key=lambda row: (_release_preference(row, ep_runtime), -int(row["saved_bytes"]),
                                           -int(row["seeders"])))
             selected = dict(options[0])
             selected["episode_id"] = ep_id
             chosen.append(selected)
     new_bytes = sum(int(row["bytes"]) for row in chosen)
-    saved = current - new_bytes
+    saved = bundle_current - new_bytes
     if saved <= 0:
         return []
     if swap:
-        if new_bytes > int(current * 0.70):
+        if new_bytes > int(bundle_current * 0.70):
             return []
         if expected and new_bytes > int(expected * 1.25):
             return []
     elif efficient and not swap:
-        if new_bytes >= current:
+        if new_bytes >= bundle_current:
             return []
     elif target is not None and saved < int(target):
         return []
-    elif target is None and new_bytes > current * (1.0 - MIN_SAVE_RATIO):
+    elif target is None and new_bytes > bundle_current * (1.0 - MIN_SAVE_RATIO):
         return []
     best = chosen[0]
     return [{
@@ -1078,6 +1150,7 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
+        _refresh_plex_after_swap(cfg, item_id)
         return True
     queued = _queue_rows(cfg, item_id)
     queued = [row for row in queued if _match_queue_download(row, job)]
@@ -1118,6 +1191,7 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
                 store.save_replace_job(item_id, job)
                 library.invalidate()
                 library.mark_dirty(store, "library")
+                _refresh_plex_after_swap(cfg, item_id)
                 return True
             attempts = int(job.get("import_retries") or 0) + 1
             job["import_retries"] = attempts
@@ -1143,6 +1217,7 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
+        _refresh_plex_after_swap(cfg, item_id)
         return True
     if imported != "needs_replace":
         job["state"] = "downloading"
@@ -1157,6 +1232,7 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
+        _refresh_plex_after_swap(cfg, item_id)
         return True
     from . import safe_import
     try:
@@ -1172,13 +1248,11 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
         return True
     if imported == "imported":
         latest = _current_bytes(cfg, item_id)
-        job.update(state="grabbed", message="Swapped", new_bytes=latest)
-        if latest and current and latest < current:
-            job["saved_bytes"] = current - latest
-            job["message"] = "Swapped · saved %s" % _size_text(current - latest)
+        _complete_swap(job, latest)
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
+        _refresh_plex_after_swap(cfg, item_id)
         return True
     if imported == "failed":
         return True
@@ -1263,6 +1337,7 @@ def _advance_episode_swap(cfg: Config, store, item_id: str, job: Dict,
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
+        _refresh_plex_after_swap(cfg, item_id)
         return True
     job.update(state="downloading", message="Waiting for the smaller download. The current file is still here.")
     store.save_replace_job(item_id, job)
@@ -1783,6 +1858,25 @@ def _notify(cfg: Config, store, body: str, item_id: str = "", title: str = "Swap
         pass
 
 
+def _refresh_plex_after_swap(cfg: Config, item_id: str, folder: str = "",
+                             verify_paths: Optional[List[str]] = None) -> None:
+    if library.source_of(cfg) != "live":
+        return
+    media_type = "movie" if str(item_id).startswith("movie-") else ("show" if str(item_id).startswith("season-") else "")
+
+    def _run() -> None:
+        try:
+            from . import fixes, plex
+            server_url, token = fixes.plex_access(cfg)
+            if server_url and token:
+                plex.safe_refresh_and_empty_trash(
+                    server_url, token, media_type=media_type, folder=folder, verify_paths=verify_paths)
+        except Exception as exc:
+            log.warning("Plex refresh/emptyTrash failed after swap %s: %s", item_id, exc)
+
+    threading.Thread(target=_run, name="plex-cleanup-after-swap", daemon=True).start()
+
+
 def _save_bg(store, item_id: str, **fields) -> Dict[str, Any]:
     jobs = store.replace_jobs() if store is not None else {}
     job = dict(jobs.get(item_id) or {})
@@ -1937,6 +2031,7 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
             if not completed:
                 _correct_missing_movie_message(cfg, store, item_id)
             if completed:
+                _refresh_plex_after_swap(cfg, item_id)
                 _finish_notice(cfg, store, item_id)
             return
         _save_bg(store, item_id, retry_previous=None)
@@ -2109,6 +2204,7 @@ def _recover_failed_jobs(cfg: Config, store) -> None:
         if completed:
             library.invalidate()
             library.mark_dirty(store, "library")
+            _refresh_plex_after_swap(cfg, item_id)
     if len(_FAILED_CHECKED) > 1000:
         for key, stamp in list(_FAILED_CHECKED.items()):
             if now - stamp >= 60:

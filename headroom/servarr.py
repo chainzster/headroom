@@ -201,12 +201,13 @@ def request_json(service: str, url: str, *, method: str = "GET",
         raise ServiceError(service, "%s sent a reply that is not JSON" % service) from None
 
 
-def request_bytes(service: str, url: str, *, headers: Optional[Dict[str, str]] = None,
+def request_bytes(service: str, url: str, *, method: str = "GET",
+                  headers: Optional[Dict[str, str]] = None,
                   timeout: float = 30, secrets: tuple = (),
                   max_bytes: Optional[int] = None,
                   allow_redirects: bool = True) -> tuple:
     _check_http_url(service, url)
-    req = urllib.request.Request(url, method="GET")
+    req = urllib.request.Request(url, method=method)
     for key, value in (headers or {}).items():
         req.add_header(key, value)
     safe = scrub_url(url, secrets)
