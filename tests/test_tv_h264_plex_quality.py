@@ -329,7 +329,8 @@ def test_quality_ranking_prefers_healthy_webdl_atmos_over_micro_webrip_and_keeps
         },
     ]
     ranked = replace._rank(list(rows), runtime_min=runtime_min)
-    assert [r["guid"] for r in ranked] == ["saon", "oldt", "psa", "yts", "starved"]
+    # saon & oldt are healthy WEB-DL DDP5.1; yts (2.55 Mbps) is micro only; starved (1.9 Mbps) & psa (2.49 Mbps < 2.5) are starved
+    assert [r["guid"] for r in ranked] == ["saon", "oldt", "yts", "starved", "psa"]
     assert ranked[0]["recommended"] is True
 
     # Words like "Bone" or "Lama" inside a movie title must not trigger micro-group demotion.
@@ -372,4 +373,185 @@ def test_audio_tier_and_site_prefix_matching():
         "[TorrentGalaxy] First Film 2018 1080p x265-NTb",
     ):
         assert replace._site_prefixed({"title": title}) is True, title
+
+
+def test_junk_release_blocks_line_audio_and_cam_without_blocking_movie_titled_cam():
+    tok = replace._LANGUAGE_CONTEXT.set(({"english"}, "Cam"))
+    try:
+        assert replace._junk_release({"title": "Cam.2018.1080p.WEB-DL.DDP5.1.H265-NTb"}) is False
+        assert replace._junk_release({"title": "Cam.2018.1080p.HDCAM.x265-Group"}) is True
+    finally:
+        replace._LANGUAGE_CONTEXT.reset(tok)
+
+    tok2 = replace._LANGUAGE_CONTEXT.set(({"english"}, "Predator: Badlands"))
+    try:
+        assert replace._junk_release({"title": "Predator.Badlands.2025.V2.1080p.WEB-DL.LINE.AUDIO.H264-AOC"}) is True
+        assert replace._junk_release({"title": "Predator.Badlands.2025.1080p.HDTS.x265-Group"}) is True
+        assert replace._junk_release({"title": "Predator.Badlands.2025.1080p.WEB-DL.KORSUB.x265-Group"}) is True
+        assert replace._junk_release({"title": "Predator.Badlands.2025.1080p.AMZN.WEB-DL.DDP5.1.H265-NTb"}) is False
+    finally:
+        replace._LANGUAGE_CONTEXT.reset(tok2)
+
+    assert replace._release_group("Juror.2.2024.1080p.WEBRip.x265.AAC-V3SP4EV3R.mkv") == "v3sp4ev3r"
+
+
+def test_auto_swap_blocks_h264_fallback_micro_starved_and_negative_cf(tmp_path, monkeypatch):
+    store = Store(tmp_path / "headroom.db")
+    cfg = SimpleNamespace(base_url="/headroom", library_source="live", origin="",
+                          radarr_url="http://radarr", radarr_api_key="r",
+                          sonarr_url="http://sonarr", sonarr_api_key="s", tr_enabled=False)
+    entry = {"id": "movie-1", "title": "Wildwood", "bytes": 8 * G, "_runtime_min": 132, "_resolution": "1080p"}
+    monkeypatch.setattr(replace.library, "source_of", lambda c: "live")
+    monkeypatch.setattr(replace.library, "activate", lambda c, s=None: "live")
+    monkeypatch.setattr(replace, "_entry", lambda item_id: entry)
+    monkeypatch.setattr(replace, "_notify", lambda *a, **k: None)
+    grabbed = []
+    monkeypatch.setattr(replace, "grab", lambda *a, **k: grabbed.append(a))
+
+    def queue_job():
+        store.save_replace_job("movie-1", {
+            "state": "queued", "background": True, "swap": False, "efficient": True,
+            "at": time.time(), "title": "Wildwood", "current_bytes": 8 * G,
+        })
+
+    # 1. H.264 fallback must NOT be auto-grabbed on Older format swap
+    monkeypatch.setattr(replace, "search", lambda *a, **k: {
+        "current_bytes": 8 * G, "runtime_min": 132,
+        "releases": [{"guid": "h264-fb", "indexer_id": 1, "title": "Wildwood.2026.1080p.WEB-DL.x264-NTb",
+                      "bytes": 4 * G, "saved_bytes": 4 * G, "fallback": True}],
+    })
+    queue_job()
+    replace._bg_one(cfg, store, "movie-1")
+    assert grabbed == []
+    assert store.replace_jobs()["movie-1"]["state"] == "no_release"
+    assert "No HEVC or AV1" in store.replace_jobs()["movie-1"]["message"]
+
+    # 2. Micro-group (YTS), bitrate-starved (< 2.5 Mbps), and negative CF must NOT be auto-grabbed
+    monkeypatch.setattr(replace, "search", lambda *a, **k: {
+        "current_bytes": 8 * G, "runtime_min": 132,
+        "releases": [
+            {"guid": "yts", "indexer_id": 1, "title": "Wildwood (2026) 1080p WEBRip 5.1 10Bit x265 -YTS",
+             "bytes": int(2.6 * G), "saved_bytes": int(5.4 * G), "resolution": "1080p", "quality": "WEBRip-1080p"},
+            {"guid": "starved", "indexer_id": 1, "title": "Wildwood.2026.1080p.WEB-DL.DDP5.1.H265-NTb",
+             "bytes": int(1.8 * G), "saved_bytes": int(6.2 * G), "resolution": "1080p", "quality": "WEBDL-1080p"},
+            {"guid": "negcf", "indexer_id": 1, "title": "Wildwood.2026.1080p.WEB-DL.DDP5.1.H265-BadCF",
+             "bytes": int(4.5 * G), "saved_bytes": int(3.5 * G), "resolution": "1080p", "quality": "WEBDL-1080p",
+             "custom_format_score": -1000},
+        ],
+    })
+    queue_job()
+    replace._bg_one(cfg, store, "movie-1")
+    assert grabbed == []
+    assert store.replace_jobs()["movie-1"]["state"] == "no_release"
+
+    # 3. Healthy WEB-DL HEVC passes and gets grabbed
+    monkeypatch.setattr(replace, "search", lambda *a, **k: {
+        "current_bytes": 8 * G, "runtime_min": 132,
+        "releases": [
+            {"guid": "good", "indexer_id": 1, "title": "Wildwood.2026.1080p.AMZN.WEB-DL.DDP5.1.H265-POOTLED",
+             "bytes": int(4.76 * G), "saved_bytes": int(3.24 * G), "resolution": "1080p", "quality": "WEBDL-1080p",
+             "custom_format_score": 125},
+        ],
+    })
+    queue_job()
+    replace._bg_one(cfg, store, "movie-1")
+    assert len(grabbed) == 1
+    assert grabbed[0][3] == "good"
+
+
+def test_file_is_hdr_preserves_hdr_on_older_format_candidate():
+    assert replace._file_is_hdr({"mediaInfo": {"videoDynamicRange": "HDR"}}) is True
+    assert replace._file_is_hdr({"mediaInfo": {"videoDynamicRange": "SDR"}, "relativePath": "Film.2024.HDR10.mkv"}) is True
+    assert replace._file_is_hdr({"mediaInfo": {"videoDynamicRange": "SDR"}, "relativePath": "Film.2024.1080p.mkv"}) is False
+    sdr_rel = {"guid": "sdr", "indexerId": 1, "title": "Film.2024.2160p.WEB-DL.H265-NTb",
+               "size": 10 * G, "quality": {"quality": {"name": "WEBDL-2160p", "resolution": 2160}}}
+    hdr_rel = {"guid": "hdr", "indexerId": 1, "title": "Film.2024.2160p.WEB-DL.HDR10.H265-NTb",
+               "size": 10 * G, "quality": {"quality": {"name": "WEBDL-2160p", "resolution": 2160}}}
+    assert replace._candidate(sdr_rel, 20 * G, 2160, min_save=1, hdr=True, swap=False) is None
+    assert replace._candidate(hdr_rel, 20 * G, 2160, min_save=1, hdr=True, swap=False) is not None
+
+
+def test_no_good_swap_excludes_checked_items_from_active_estimates_and_reappears_on_file_change(tmp_path, monkeypatch):
+    from headroom.app import create_app
+    from headroom.config import Config
+    from headroom.monitor import Monitor
+
+    # Unit checks for no_good_swap()
+    jobs = {
+        "movie-1": {"state": "no_release", "current_bytes": 10 * G, "message": "Only micro-encode releases available"},
+        "movie-2": {"state": "no_release", "current_bytes": 10 * G, "can_add": True, "message": "Not in Radarr"},
+    }
+    assert replace.no_good_swap({"id": "movie-1", "bytes": 10 * G}, jobs) is not None
+    assert replace.no_good_swap({"id": "movie-1", "bytes": 12 * G}, jobs) is None  # file changed >2%
+    assert replace.no_good_swap({"id": "movie-2", "bytes": 10 * G}, jobs) is None  # can_add stays active
+
+    # Integration check on /reclaim/older and /reclaim/oversized
+    cfg = Config(base_url="/headroom", data_dir=str(tmp_path),
+                 tautulli_url="http://t", tautulli_api_key="t",
+                 sonarr_url="http://s", sonarr_api_key="s",
+                 radarr_url="http://r", radarr_api_key="r")
+    store = Store(tmp_path / "headroom.db")
+    store.save_replace_job("movie-1", {"state": "no_release", "current_bytes": 10 * G,
+                                       "message": "Only micro-encode releases available"})
+    view = {
+        "now": int(time.time()),
+        "quota_raw": {"used": 500 * G, "total": 1000 * G, "free": 500 * G, "percent": 50.0,
+                      "change_24h": None, "change_7d": None, "ts": int(time.time())},
+        "percent_raw": 50.0,
+        "entries": [
+            {"id": "movie-1", "kind": "movie", "title": "Checked Film", "bytes": 10 * G, "status": "ranked", "kept": False},
+            {"id": "movie-2", "kind": "movie", "title": "Active Film", "bytes": 10 * G, "status": "ranked", "kept": False},
+        ],
+        "oversized": [
+            {"id": "movie-1", "kind": "movie", "title": "Checked Film", "bytes": 10 * G, "typical_bytes": 4 * G,
+             "savings_bytes": 6 * G, "ratio": 2.5, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+            {"id": "movie-2", "kind": "movie", "title": "Active Film", "bytes": 10 * G, "typical_bytes": 4 * G,
+             "savings_bytes": 5 * G, "ratio": 2.5, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+        ],
+        "summary": {"suggested_bytes": 0, "suggested_count": 0, "never_bytes": 0, "never_count": 0,
+                    "oversized_bytes": 11 * G, "oversized_count": 2, "categories": [], "junk_bytes": 0},
+        "tree": {"name": "Used", "bytes": 0, "total": 0, "free": 0, "children": []},
+        "chart": {"name": "Used", "bytes": 0, "total": 0, "free": 0, "children": []},
+        "report": {"leftovers": {"enabled": False, "error": None, "items": [], "torrents": 0},
+                   "junk": [], "files": [], "duplicates": []},
+        "scan": {"ts": int(time.time()), "total": 0},
+        "look": {
+            "h264": {
+                "count": 2, "bytes": 20 * G, "saving_bytes": 11 * G,
+                "items": [
+                    {"id": "movie-1", "kind": "movie", "title": "Checked Film", "bytes": 10 * G,
+                     "saving_bytes": 6 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                    {"id": "movie-2", "kind": "movie", "title": "Active Film", "bytes": 10 * G,
+                     "saving_bytes": 5 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                ],
+            },
+            "uhd": {"count": 0, "bytes": 0, "items": []},
+            "incomplete": {"count": 0, "bytes": 0, "items": []},
+            "duplicates": {"count": 0, "bytes": 0, "items": []},
+            "music": {"count": 0, "bytes": 0, "items": []},
+        },
+        "library_fixes": {"count": 0, "bytes": 0, "groups": []},
+        "category_events": [],
+        "watch_version": model.WATCH_VERSION,
+    }
+    monkeypatch.setattr(library, "activate", lambda c, s=None: (model.set_live(True), model.use_runtime(None, view["now"], view), "live")[2])
+    monkeypatch.setattr(library, "maybe_ui_refresh", lambda c, s=None: None)
+    monkeypatch.setattr(library, "start_warm", lambda *a, **k: None)
+    mon = Monitor(cfg, store)
+    app = create_app(cfg, store, mon)
+    client = app.test_client()
+
+    older_html = client.get("/headroom/reclaim/older").data.decode("utf-8")
+    assert "Active Film" in older_html
+    assert "Checked — no good swap found" in older_html
+    assert "Only micro-encode releases available" in older_html
+    assert "Check again" in older_html
+    # Estimate must be 5 GB (Active Film only), NOT 11 GB
+    assert "5.0" in older_html and "11.0" not in older_html
+
+    over_html = client.get("/headroom/reclaim/oversized").data.decode("utf-8")
+    assert "Checked — no good swap found" in over_html
+    assert ">1</span> big files" in over_html
+    assert "5.0" in over_html and "11.0" not in over_html
+
 

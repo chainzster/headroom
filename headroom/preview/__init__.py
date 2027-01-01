@@ -115,28 +115,30 @@ def _decorate_look(look, links, entries=None):
                 parent = os.path.dirname(norm)
                 if parent and parent not in by_path:
                     by_path[parent] = info
+    def _decorate_look_row(item):
+        row = dict(item)
+        item_id = str(row.get("id") or "")
+        is_season = item_id.startswith("season-")
+        lookup = by_id.get(item_id) or (by_id.get(str(row.get("show_id") or "")) if row.get("show_id") else None)
+        if not lookup and row.get("title"):
+            lookup = by_title.get(str(row.get("title") or "").strip().lower())
+        kind = "show" if is_season else (row.get("kind") or (lookup[1] if lookup else "movie"))
+        if kind == "season":
+            kind = "show"
+        row["kind"] = kind
+        poster_url = lookup[0] if lookup else None
+        if not poster_url and row.get("poster_key"):
+            poster_url = _poster_url(row.get("poster_key"))
+        row["poster_url"] = poster_url
+        row["show_status"] = row.get("show_status") or (lookup[2] if lookup else "")
+        row["links"] = model.entry_links({"kind": kind, "links_src": row.get("links_src") or {}}, links)
+        return row
+
     for key in ("h264", "uhd"):
-        items = []
-        for item in (look.get(key) or {}).get("items") or []:
-            row = dict(item)
-            item_id = str(row.get("id") or "")
-            is_season = item_id.startswith("season-")
-            lookup = by_id.get(item_id) or (by_id.get(str(row.get("show_id") or "")) if row.get("show_id") else None)
-            if not lookup and row.get("title"):
-                lookup = by_title.get(str(row.get("title") or "").strip().lower())
-            kind = "show" if is_season else (row.get("kind") or (lookup[1] if lookup else "movie"))
-            if kind == "season":
-                kind = "show"
-            row["kind"] = kind
-            poster_url = lookup[0] if lookup else None
-            if not poster_url and row.get("poster_key"):
-                poster_url = _poster_url(row.get("poster_key"))
-            row["poster_url"] = poster_url
-            row["show_status"] = row.get("show_status") or (lookup[2] if lookup else "")
-            row["links"] = model.entry_links({"kind": kind, "links_src": row.get("links_src") or {}}, links)
-            items.append(row)
-        if key in look:
-            look[key]["items"] = items
+        if key in look and isinstance(look[key], dict):
+            look[key]["items"] = [_decorate_look_row(item) for item in (look[key].get("items") or [])]
+            if look[key].get("checked"):
+                look[key]["checked"] = [_decorate_look_row(item) for item in (look[key].get("checked") or [])]
     if "duplicates" in look and isinstance(look["duplicates"], dict):
         dup_items = []
         for item in look["duplicates"].get("items") or []:
@@ -529,23 +531,50 @@ def _context(active):
     swap_store = _store()
     swap_jobs = swap_store.replace_jobs() if swap_store is not None and mode == "live" else {}
     look_data = data.get("look") or model.build_look([])
+    oversized_checked = []
     if swap_jobs:
-        oversized = [row for row in oversized if not replace.stale_completed(row, swap_jobs)]
+        active_oversized = []
+        for row in oversized:
+            if replace.stale_completed(row, swap_jobs):
+                continue
+            checked_job = replace.no_good_swap(row, swap_jobs)
+            if checked_job is not None:
+                c = dict(row)
+                c["no_swap_reason"] = str(checked_job.get("message") or "No good swap found")
+                oversized_checked.append(c)
+                continue
+            active_oversized.append(row)
+        oversized = active_oversized
         look_data = json_copy(look_data)
         for key in ("h264", "uhd"):
             block = look_data.get(key)
             if not block:
                 continue
             before = list(block.get("items") or [])
-            after = [row for row in before if not replace.stale_completed(row, swap_jobs)]
-            removed = [row for row in before if replace.stale_completed(row, swap_jobs)]
-            if removed:
+            after = []
+            checked_rows = []
+            changed = False
+            for row in before:
+                if replace.stale_completed(row, swap_jobs):
+                    changed = True
+                    continue
+                checked_job = replace.no_good_swap(row, swap_jobs)
+                if checked_job is not None:
+                    c = dict(row)
+                    c["no_swap_reason"] = str(checked_job.get("message") or "No good swap found")
+                    checked_rows.append(c)
+                    changed = True
+                    continue
+                after.append(row)
+            if changed:
                 block["items"] = after
                 block["count"] = len(after)
-                block["bytes"] = max(0, int(block.get("bytes") or 0) - sum(int(row.get("bytes") or 0) for row in removed))
+                block["bytes"] = sum(int(row.get("bytes") or 0) for row in after)
                 if "saving_bytes" in block:
-                    block["saving_bytes"] = max(0, int(block.get("saving_bytes") or 0) -
-                                                sum(int(row.get("saving_bytes") or 0) for row in removed))
+                    block["saving_bytes"] = sum(int(row.get("saving_bytes") or 0) for row in after)
+            if checked_rows:
+                block["checked"] = checked_rows
+                block["checked_count"] = len(checked_rows)
         data["look"] = look_data
     data["summary"] = dict(data.get("summary") or {})
     data["summary"]["oversized_count"] = len(oversized)
@@ -562,6 +591,7 @@ def _context(active):
         "thresholds": _thresholds(),
         "entries": entries,
         "oversized": oversized,
+        "oversized_checked": oversized_checked,
         "summary": data["summary"],
         "tree": data["tree"],
         "look": _decorate_look(data.get("look") or model.build_look([]), links, entries),

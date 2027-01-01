@@ -143,6 +143,44 @@
 </div>
 <p class="footnote" data-swap-status></p>
 {% endif %}
+{% if look_kind == 'h264' and block.get('checked') %}
+<section class="card checked-swaps-card">
+  <details class="settings-disclose checked-swaps" data-checked-swaps>
+    <summary class="settings-disclose-head">
+      <span class="settings-disclose-text">
+        <h2 class="card-title">Checked — no good swap found</h2>
+        <span class="settings-disclose-summary">{{ block['checked']|length }} {{ 'title' if block['checked']|length == 1 else 'titles' }} excluded from estimates</span>
+      </span>
+      {{ icon('chevron', 'disclosure') }}
+    </summary>
+    <div class="settings-disclose-body">
+      <p class="card-sub">Already searched with no equivalent-quality smaller HEVC or AV1 copy available. They stay off your list unless the file changes or you check again.</p>
+      <ul class="group checked-swaps-list">
+        {% for item in block['checked'] %}
+        {% set is_tv = item.kind == 'show' or item.kind == 'season' %}
+        <li class="look-item checked-swap-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}">
+          <div class="row look-row checked-swap-row has-art">
+            <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
+            <span class="row-text item-text">
+              <span class="row-heading item-heading"><span class="row-title item-title">{{ item.title or item.name }}</span></span>
+              <span class="item-meta">
+                <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
+                {% if item.subtitle %}{{ item.subtitle }}{% endif %}
+                {% if item.quality %}<span class="badge">{{ item.quality }}</span>{% endif %}
+              </span>
+              <span class="row-sub checked-swap-reason">{{ item.no_swap_reason }}</span>
+            </span>
+            <span class="row-value item-size">{{ item.bytes|size }}</span>
+            <button type="button" class="btn btn-quiet btn-small" data-replace data-id="{{ item.id }}" data-efficient="1" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}">Check again</button>
+          </div>
+          <span data-replace-pending hidden>Checking again…</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </details>
+</section>
+{% endif %}
 {% endblock %}
 
 {% block overlays %}

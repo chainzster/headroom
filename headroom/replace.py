@@ -144,8 +144,6 @@ def _candidate(release: Dict, current_bytes: int, current_res: int,
             return None
         if not _res_matches(res, current_res, allow_upgrade_res):
             return None
-        if hdr and not _release_hdr(release):
-            return None
     else:
         if min_save is not None:
             if saved < int(min_save):
@@ -154,6 +152,8 @@ def _candidate(release: Dict, current_bytes: int, current_res: int,
             return None
         if current_res and res and res < current_res and not (current_res >= 2160 and res >= 1080):
             return None
+    if hdr and not _release_hdr(release):
+        return None
     codec_text = " ".join([str(release.get("videoCodec") or ""), str(release.get("title") or "")]).lower()
     codec = model.codec_family(release.get("videoCodec") or release.get("title"))
     if re.search(r"(?:^|[^a-z0-9])av1(?:[^a-z0-9]|$)", codec_text):
@@ -175,6 +175,7 @@ def _candidate(release: Dict, current_bytes: int, current_res: int,
         "resolution": model.resolution_label(quality.get("resolution")) or "",
         "seeders": int(release.get("seeders") or 0),
         "quality": quality.get("name") or "",
+        "custom_format_score": int(release.get("customFormatScore") or 0),
     }
 
 
@@ -352,6 +353,7 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict) 
         "plex_only": False,
         "current_bytes": current,
         "target_save": target,
+        "runtime_min": runtime_min,
     }
     if not payload["releases"] and efficient and not swap and str(item_id).startswith("movie-") and diag["fallback"]:
         payload["releases"] = _rank(diag["fallback"], runtime_min)[:12]
@@ -461,15 +463,16 @@ _SITE_PREFIX = re.compile(
 
 _REPUTABLE_GROUPS = {
     "ntb", "flux", "cmrg", "framestor", "qxr", "tigole", "sparks",
-    "geckos", "hallowed", "kitsune", "d3g", "playweb", "joy", "successfulcrab", "tayto",
+    "geckos", "hallowed", "kitsune", "d3g", "playweb", "successfulcrab", "tayto",
     "alsa", "bhdstudio", "ctrlhd", "don", "hifi", "lol", "rartv", "cakes", "trollhd",
     "taoe", "sartre", "neonoir", "saon", "vyndros", "silence", "byndr",
 }
 _MICRO_GROUPS = {
     "yts", "yts.mx", "yts.gg", "yts.bz", "yts.lt", "yify", "psa", "megusta", "ion10",
     "rarbg", "tgx", "rapta", "lama", "bone", "pahe", "galaxyrg", "galaxytv", "ettv", "eztv",
+    "rmteam", "zero00", "v3sp4ev3r", "pgw", "1xbet", "joy",
 }
-_MIN_HEALTHY_MBPS = {2160: 6.5, 1080: 2.2, 720: 1.2, 480: 0.7}
+_MIN_HEALTHY_MBPS = {2160: 8.0, 1080: 2.5, 720: 1.4, 480: 0.8}
 _GOOD_AUDIO_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:"
     r"atmos|truehd|flac"
@@ -479,7 +482,17 @@ _GOOD_AUDIO_RE = re.compile(
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
-_GROUP_TAIL_RE = re.compile(r"-([a-z0-9.]+)(?:\s*\[[^\]]+\])*(?:\.(?:mkv|mp4|avi))?$", re.IGNORECASE)
+_TEN_BIT_RE = re.compile(r"(?:^|[^a-z0-9])(?:10[- .]?bits?|hi10p?|main10)(?:[^a-z0-9]|$)", re.IGNORECASE)
+_JUNK_RELEASE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    r"cam|hdcam|camrip|ts|hdts|telesync|telecine|workprint|wp|screener|dvdscr|bdscr|r5"
+    r"|line[- .]?audio|mic[- .]?audio|clean[- .]?audio|md[- .]?audio"
+    r"|korsub|hardcoded|hc[- .]?subs?|1xbet"
+    r")(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_VIDEO_EXT_RE = re.compile(r"\.(?:mkv|mp4|avi|m4v|mov)$", re.IGNORECASE)
+_GROUP_TAIL_RE = re.compile(r"-([a-z0-9.]+)(?:\s*\[[^\]]+\])*$", re.IGNORECASE)
 
 
 def _language_name(value: Any) -> str:
@@ -587,7 +600,7 @@ def _site_prefixed(row: Dict) -> bool:
 
 
 def _release_group(title: str) -> str:
-    clean = str(title or "").strip()
+    clean = _VIDEO_EXT_RE.sub("", str(title or "").strip()).strip()
     low = clean.lower()
     if re.search(r"(?:^|[^a-z0-9])yts(?:\.[a-z]+)?(?:[^a-z0-9]|$)|yify", low):
         return "yts"
@@ -595,10 +608,37 @@ def _release_group(title: str) -> str:
     if match_group:
         return match_group.group(1).lower()
     tail_micro = re.search(
-        r"[-.\s\[](psa|rapta|megusta|lama|bone|pahe)(?:[\]\s-]*)(?:\.(?:mkv|mp4|avi))?$",
+        r"[-.\s\[](psa|rapta|megusta|lama|bone|pahe|rmteam|zero00|joy|pgw|1xbet)(?:[\]\s-]*)$",
         low,
     )
     return tail_micro.group(1) if tail_micro else ""
+
+
+def _junk_release(release: Dict) -> bool:
+    qname = str((((release.get("quality") or {}).get("quality")) or {}).get("name") or "").strip().lower()
+    if qname in ("workprint", "cam", "telesync", "telecine", "dvdscr", "regional"):
+        return True
+    title = str(release.get("title") or "")
+    context = _LANGUAGE_CONTEXT.get() or (set(), "")
+    media_title = str(context[1] or "").strip()
+    check = title
+    if media_title:
+        pat = r"\W+".join(re.escape(tok) for tok in re.findall(r"\w+", media_title))
+        if pat:
+            check = re.sub(pat, " ", check, count=1, flags=re.IGNORECASE)
+    return bool(_JUNK_RELEASE_RE.search(check))
+
+
+def _file_is_hdr(file_obj: Optional[Dict]) -> bool:
+    if not isinstance(file_obj, dict):
+        return False
+    media = file_obj.get("mediaInfo") or {}
+    for key in ("videoDynamicRange", "videoDynamicRangeType"):
+        val = str(media.get(key) or "").strip().upper()
+        if val and val != "SDR":
+            return True
+    path = str(file_obj.get("relativePath") or file_obj.get("path") or "").upper()
+    return bool(re.search(r"(?:^|[^A-Z0-9])(?:HDR10\+?|HDR|DV|DOVI|DOLBY[ ._-]?VISION)(?:[^A-Z0-9]|$)", path))
 
 
 def _source_tier(row: Dict) -> int:
@@ -637,19 +677,47 @@ def _release_preference(row: Dict, runtime_min: int = 0) -> tuple:
     group = _release_group(title)
     micro = 1 if group in _MICRO_GROUPS else 0
     reputable = 0 if group in _REPUTABLE_GROUPS else 1
+    cf_score = int(row.get("custom_format_score") or 0)
+    cf_neg = 1 if cf_score < 0 else 0
+    bit10 = 0 if _TEN_BIT_RE.search(title) else 1
     return (
         1 if _site_prefixed(row) else 0,
+        cf_neg,
         _bitrate_starved(row, runtime_min),
         micro,
         _source_tier(row),
         _audio_tier(row),
         reputable,
+        bit10,
+        -cf_score,
     )
+
+
+def _auto_swap_problem(row: Dict, runtime_min: int = 0, efficient: bool = False, swap: bool = False) -> str:
+    """Return a non-empty reason if an automated swap should refuse this candidate."""
+    if efficient and not swap and row.get("fallback"):
+        return "No HEVC or AV1 release at the same resolution"
+    episodes = row.get("episodes") if isinstance(row.get("episodes"), list) else None
+    if episodes:
+        for ep in episodes:
+            problem = _auto_swap_problem(
+                ep, runtime_min=int(ep.get("_runtime_min") or 0), efficient=efficient, swap=swap)
+            if problem:
+                return problem
+        return ""
+    if int(row.get("custom_format_score") or 0) < 0:
+        return "Only low-quality releases available"
+    if _release_group(row.get("title") or "") in _MICRO_GROUPS:
+        return "Only micro-encode releases available"
+    if _bitrate_starved(row, runtime_min):
+        return "Only low-bitrate releases available"
+    return ""
+
 
 def _accept(release: Dict, current: int, current_res: int, efficient: bool,
             target: Optional[int], expected: Optional[int] = None, hdr: bool = False,
             swap: bool = False, allow_upgrade_res: bool = False) -> Optional[Dict]:
-    if _blocking_rejections(release) or _release_language_problem(release):
+    if _blocking_rejections(release) or _release_language_problem(release) or _junk_release(release):
         return None
     stall_context = _STALL_SEARCH.get()
     if stall_context:
@@ -751,6 +819,8 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
                     raise
                 metadata = {}
         _set_language_context(entry, metadata, radarr)
+        if not hdr and _file_is_hdr(metadata.get("movieFile")):
+            hdr = True
         upgrade_expected = None
         if swap and expected:
             runtime = int(entry.get("_runtime_min") or 0)
@@ -862,6 +932,7 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
         info = episode.get("episodeFile") or {}
         media = info.get("mediaInfo") or {}
         ep_runtime = model.oversized_runtime_min(media.get("runTime"), episode.get("runtime"))
+        ep_hdr = bool(hdr or _file_is_hdr(info))
         file_bytes = int(info.get("size") or 0) or max(bundle_current // max(len(episodes), 1), 1)
         expected_file = _episode_expected(episode) if swap else None
         upgrade_expected_file = None
@@ -869,7 +940,7 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
             upgrade_expected_file = max(expected_file, model.oversized_expected("tv", ep_runtime, "1080p") if ep_runtime else 0) or None
         ep_id = int(episode["id"])
         ep_file_id = int(info["id"]) if info.get("id") is not None else None
-        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_runtime, ep_id, ep_file_id
+        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_runtime, ep_hdr, ep_id, ep_file_id
 
     # Sonarr can take more than a minute per episode. Search at most three
     # episodes at once, and stop if an episode has no suitable replacement.
@@ -890,13 +961,14 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
                 results = [future.result() for future in futures]
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
-        for raw, file_bytes, episode_expected, upgrade_expected_file, ep_runtime, ep_id, ep_file_id in results:
+        for raw, file_bytes, episode_expected, upgrade_expected_file, ep_runtime, ep_hdr, ep_id, ep_file_id in results:
             _record(raw, file_bytes, current_res)
             options = _accept_releases(
-                raw, file_bytes, current_res, efficient, None, episode_expected, hdr, swap,
+                raw, file_bytes, current_res, efficient, None, episode_expected, ep_hdr, swap,
                 upgrade_expected=upgrade_expected_file)
             for row in options:
                 row["episode_id"] = ep_id
+                row["_runtime_min"] = ep_runtime
                 if ep_file_id is not None:
                     row["episode_file_id"] = ep_file_id
             if not options:
@@ -2058,12 +2130,26 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
         _SEARCH_DEADLINE.reset(token)
     releases = found.get("releases") or []
     current_bytes = int(found.get("current_bytes") or 0)
+    runtime_min = int(found.get("runtime_min") or 0)
     # Never grab a candidate that isn't smaller than the current file.
     releases = [r for r in releases if int(r.get("saved_bytes") or 0) > 0
                 and int(r.get("bytes") or 0) > 0
                 and (not current_bytes or int(r.get("bytes") or 0) < current_bytes)]
+    quality_reason = ""
+    if releases and library.source_of(cfg) == "live":
+        healthy = []
+        reasons = []
+        for r in releases:
+            prob = _auto_swap_problem(r, runtime_min=runtime_min, efficient=efficient, swap=swap)
+            if prob:
+                reasons.append(prob)
+            else:
+                healthy.append(r)
+        if not healthy and reasons:
+            quality_reason = reasons[0]
+        releases = healthy
     if found.get("plex_only") or not releases:
-        reason = found.get("message") or "No smaller release found"
+        reason = quality_reason or found.get("message") or "No smaller release found"
         _save_bg(store, item_id, state="no_release", message=reason, notified=True,
                  can_add=bool(found.get("plex_only") and found.get("can_add")))
         _notify(cfg, store, "%s · %s. The current file was kept." % (title, reason.rstrip(".")), item_id,
@@ -2288,6 +2374,19 @@ def stale_completed(item: Dict, jobs: Dict[str, Dict]) -> bool:
     if current and size > current * 1.02:
         return False
     return True
+
+
+def no_good_swap(item: Dict, jobs: Dict[str, Dict]) -> Optional[Dict]:
+    """Return the no_release job when a checked title has no good swap and hasn't changed on disk."""
+    job = jobs.get(str(item.get("id") or "")) or {}
+    if job.get("state") != "no_release" or job.get("can_add"):
+        return None
+    current = int(job.get("current_bytes") or 0)
+    size = int(item.get("bytes") or 0)
+    # If the file on disk was replaced with a meaningfully different copy, surface it again.
+    if current and size and abs(size - current) > max(current * 0.02, 1024 * 1024):
+        return None
+    return job
 
 
 def status(cfg: Config, store) -> Dict[str, Any]:

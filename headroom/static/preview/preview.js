@@ -2792,12 +2792,19 @@
   }
 
   function syncCompletedSwap(row, job) {
+    var shown = Number(row.getAttribute("data-bytes") || 0);
+    if (row.hasAttribute("data-swap-candidate")) {
+      var nrCur = Number((job && job.current_bytes) || 0);
+      var isNoRel = !!(job && job.state === "no_release" && !job.can_add
+        && (!nrCur || !shown || Math.abs(shown - nrCur) <= Math.max(nrCur * 0.02, 1024 * 1024)));
+      if (isNoRel) row.setAttribute("data-swap-no-release", "");
+      else if (row.removeAttribute) row.removeAttribute("data-swap-no-release");
+    }
     if (!swapDone(job)) return;
     var current = Number(job.current_bytes || 0);
     var next = Number(job.new_bytes || 0);
     if (!next && current && job.saved_bytes) next = current - Number(job.saved_bytes);
     if (!next) next = Number(job.release_bytes || 0);
-    var shown = Number(row.getAttribute("data-bytes") || 0);
     if (row.hasAttribute("data-swap-candidate")) {
       if (!completedCandidate(job, shown)) return;
       row.hidden = true;
@@ -2830,23 +2837,30 @@
 
   function syncSwapCounts(jobs) {
     var oversized = $$(".big-item[data-swap-candidate]");
-    if (oversized.some(function (row) { return row.hasAttribute("data-swap-completed"); })) {
-      var left = oversized.filter(function (row) { return !row.hidden; });
+    if (oversized.some(function (row) { return row.hasAttribute("data-swap-completed") || row.hasAttribute("data-swap-no-release"); })) {
+      var left = oversized.filter(function (row) { return !row.hidden && !row.hasAttribute("data-swap-no-release"); });
       setText("[data-oversized-count]", left.length);
       setText("[data-oversized-bytes]", fmtSize(left.reduce(function (sum, row) {
         return sum + Number(row.getAttribute("data-savings") || 0);
       }, 0)));
     }
     var older = $("[data-older-savings]");
-    if (older && $$("[data-swap-completed]").length) {
+    if (older && ($$("[data-swap-completed]").length || $$("[data-swap-no-release]").length)) {
       older.textContent = fmtSize($$("[data-swap-candidate]").filter(function (row) {
-        return !row.hidden;
+        return !row.hidden && !row.hasAttribute("data-swap-no-release");
       }).reduce(function (sum, row) { return sum + Number(row.getAttribute("data-savings") || 0); }, 0));
     }
     $$("[data-swap-summary]").forEach(function (link) {
       var candidates;
       try { candidates = JSON.parse(link.getAttribute("data-swap-summary")); } catch (err) { return; }
-      var removed = candidates.filter(function (c) { return completedCandidate(jobs[c[0]], Number(c[1])); });
+      var removed = candidates.filter(function (c) {
+        var j = jobs[c[0]];
+        var shown = Number(c[1]);
+        var nrCur = Number((j && j.current_bytes) || 0);
+        var isNoRel = !!(j && j.state === "no_release" && !j.can_add
+          && (!nrCur || !shown || Math.abs(shown - nrCur) <= Math.max(nrCur * 0.02, 1024 * 1024)));
+        return completedCandidate(j, shown) || isNoRel;
+      });
       if (!removed.length && !link._swapSummaryChanged) return;
       link._swapSummaryChanged = true;
       var left = candidates.filter(function (c) { return removed.indexOf(c) === -1; });
@@ -2874,7 +2888,8 @@
       if (busy) active++;
       if (state === "queued") queued++;
       swapRowsFor(id).forEach(function (row) {
-        var dismissed = !!job.dismissed && (state === "failed" || state === "no_release");
+        var dismissed = (!!job.dismissed && (state === "failed" || state === "no_release"))
+          || (row.classList.contains("checked-swap-item") && state === "no_release");
         if (dismissed) {
           var oldMark = row.querySelector("[data-replace-pending]");
           if (oldMark) {
