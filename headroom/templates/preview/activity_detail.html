@@ -1,0 +1,390 @@
+{% extends "preview/base.html" %}
+{% from "preview/_macros.html" import icon %}
+{% block title %}{{ detail.title }} · Activity{% endblock %}
+
+{% block content %}
+<div class="act-detail" data-activity-detail-root
+     data-detail-api="{{ url_for('preview.api_activity_detail', entry_kind=detail.entry_kind, detail_key=detail.detail_key) }}"
+     {% if detail.is_live %}data-activity-detail-live="1"{% endif %}>
+
+  <nav class="act-back-bar" aria-label="Back to Activity">
+    <a class="act-back-link" href="{{ back_url }}">
+      {{ icon('chevron', 'act-back-chevron') }}
+      <span>Activity</span>
+    </a>
+  </nav>
+
+  {# Layer 1: Hero Summary Card #}
+  <section class="card act-hero" aria-label="Summary">
+    <div class="act-hero-top">
+      {% if detail.poster_url %}
+      <span class="act-hero-poster" aria-hidden="true">
+        {{ icon('movie' if detail.media_kind != 'show' else 'season') }}
+        <img src="{{ detail.poster_url }}" alt="" width="72" height="108">
+      </span>
+      {% else %}
+      <span class="act-hero-tile tile-outcome-{{ detail.tone }}" aria-hidden="true">
+        {% if detail.is_live %}<span class="spinner"></span>
+        {% elif detail.outcome == 'swapped' %}{{ icon('oversized') }}
+        {% elif detail.outcome == 'deleted' %}{{ icon('reclaim') }}
+        {% elif detail.outcome == 'skipped' %}{{ icon('info') }}
+        {% else %}{{ icon('alert') }}{% endif %}
+      </span>
+      {% endif %}
+
+      <div class="act-hero-body">
+        <span class="act-status-badge act-pill-{{ detail.tone }}">
+          {% if detail.is_live %}<span class="act-badge-dot"></span>
+          {% elif detail.tone == 'ok' %}{{ icon('check', 'act-pill-icon') }}
+          {% elif detail.tone == 'warn' %}{{ icon('info', 'act-pill-icon') }}
+          {% else %}{{ icon('alert', 'act-pill-icon') }}{% endif %}
+          <span>{{ detail.status_label }}</span>
+        </span>
+        <h1 class="act-hero-title">{{ detail.title }}</h1>
+        <p class="act-hero-sub">{{ detail.subtitle }}</p>
+        <p class="act-hero-headline">{{ detail.headline }}</p>
+        {% if detail.formatted_time %}
+        <p class="act-hero-time">{{ detail.formatted_time }}{% if detail.ts %} · {{ detail.ts|ago }}{% endif %}</p>
+        {% endif %}
+      </div>
+    </div>
+
+    {# Tabular Metric Strip #}
+    <div class="act-metrics" aria-label="Key metrics">
+      {% if detail.outcome == 'swapped' %}
+      <div class="act-metric">
+        <span class="act-metric-label">Before</span>
+        <strong class="act-metric-value">{% if detail.comparison.before.size_bytes %}{{ detail.comparison.before.size_bytes|size }}{% else %}—{% endif %}</strong>
+      </div>
+      <div class="act-metric">
+        <span class="act-metric-label">After</span>
+        <strong class="act-metric-value">{% if detail.comparison.after.size_bytes %}{{ detail.comparison.after.size_bytes|size }}{% else %}—{% endif %}</strong>
+      </div>
+      <div class="act-metric act-metric-accent">
+        <span class="act-metric-label">Saved</span>
+        <strong class="act-metric-value act-val-saved">
+          {% if detail.comparison.saved_bytes %}+{{ detail.comparison.saved_bytes|size }}{% if detail.comparison.pct_smaller %} <small>{{ detail.comparison.pct_smaller }}%</small>{% endif %}{% else %}—{% endif %}
+        </strong>
+      </div>
+      {% elif detail.outcome == 'deleted' %}
+      <div class="act-metric act-metric-accent">
+        <span class="act-metric-label">Space freed</span>
+        <strong class="act-metric-value act-val-saved">{% if detail.comparison.saved_bytes %}+{{ detail.comparison.saved_bytes|size }}{% else %}0 B{% endif %}</strong>
+      </div>
+      <div class="act-metric">
+        <span class="act-metric-label">Action</span>
+        <strong class="act-metric-value act-metric-text">{{ detail.swap_type_label }}</strong>
+      </div>
+      <div class="act-metric">
+        <span class="act-metric-label">Status</span>
+        <strong class="act-metric-value act-metric-text">Removed</strong>
+      </div>
+      {% elif detail.is_live %}
+      <div class="act-metric">
+        <span class="act-metric-label">Current file</span>
+        <strong class="act-metric-value">{% if detail.comparison.before.size_bytes %}{{ detail.comparison.before.size_bytes|size }}{% else %}—{% endif %}</strong>
+      </div>
+      <div class="act-metric">
+        <span class="act-metric-label">Target size</span>
+        <strong class="act-metric-value">{% if detail.comparison.after.size_bytes %}{{ detail.comparison.after.size_bytes|size }}{% else %}Searching{% endif %}</strong>
+      </div>
+      <div class="act-metric act-metric-accent">
+        <span class="act-metric-label">Est. saving</span>
+        <strong class="act-metric-value">{% if detail.comparison.saved_bytes %}~{{ detail.comparison.saved_bytes|size }}{% else %}—{% endif %}</strong>
+      </div>
+      {% else %}
+      <div class="act-metric">
+        <span class="act-metric-label">Current file</span>
+        <strong class="act-metric-value">{% if detail.comparison.before.size_bytes %}{{ detail.comparison.before.size_bytes|size }}{% else %}—{% endif %}</strong>
+      </div>
+      <div class="act-metric">
+        <span class="act-metric-label">Outcome</span>
+        <strong class="act-metric-value act-metric-text">{{ detail.status_label }}</strong>
+      </div>
+      <div class="act-metric">
+        <span class="act-metric-label">Original file</span>
+        <strong class="act-metric-value act-metric-text">Kept safely</strong>
+      </div>
+      {% endif %}
+    </div>
+
+    {% if detail.outcome == 'swapped' and detail.comparison.before.size_bytes and detail.comparison.after.size_bytes %}
+    <div class="act-size-bars" aria-label="Size comparison">
+      <div class="act-bar-row">
+        <span class="act-bar-label">Original</span>
+        <span class="act-bar-track"><span class="act-bar-fill act-bar-before" style="width: {{ detail.comparison.bar_before_pct }}%"></span></span>
+        <span class="act-bar-num">{{ detail.comparison.before.size_bytes|size }}</span>
+      </div>
+      <div class="act-bar-row">
+        <span class="act-bar-label">After</span>
+        <span class="act-bar-track"><span class="act-bar-fill act-bar-after" style="width: {{ detail.comparison.bar_after_pct }}%"></span></span>
+        <span class="act-bar-num">{{ detail.comparison.after.size_bytes|size }}</span>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if detail.is_live and detail.progress_pct is not none %}
+    <div class="act-live-progress">
+      <div class="act-live-progress-head">
+        <span>Download progress</span>
+        <strong>{{ detail.progress_pct }}%</strong>
+      </div>
+      <span class="activity-progress act-progress-wide" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ detail.progress_pct }}">
+        <span class="activity-progress-bar" style="width: {{ detail.progress_pct }}%"></span>
+      </span>
+    </div>
+    {% endif %}
+
+    {% if detail.actions.can_retry or detail.actions.can_add or detail.links %}
+    <div class="act-actions">
+      {% if detail.actions.can_retry %}
+      <button type="button" class="btn btn-primary" data-replace data-detail-retry
+              data-id="{{ detail.id }}"
+              data-swap-one="{{ '1' if detail.actions.swap_flag else '0' }}"
+              data-efficient="{{ '1' if detail.actions.efficient_flag else '0' }}">
+        Try swap again
+      </button>
+      {% elif detail.actions.can_add %}
+      <button type="button" class="btn btn-primary" data-detail-add-radarr data-id="{{ detail.id }}">
+        Add to Radarr
+      </button>
+      {% endif %}
+      {% for link in detail.links or [] %}
+      <a class="btn btn-small act-ext-link" href="{{ link.url }}" target="_blank" rel="noopener noreferrer" data-ext>
+        <span>{{ link.label }}</span>{{ icon('open', 'act-ext-icon') }}
+      </a>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+
+  {# Layer 2A: Why it wasn't swapped #}
+  {% if detail.why %}
+  <section class="card act-why act-why-{{ detail.tone }}" aria-labelledby="act-why-heading">
+    <div class="act-why-head">
+      <span class="tile tile-outcome-{{ detail.tone }}" aria-hidden="true">
+        {% if detail.tone == 'warn' %}{{ icon('info') }}{% else %}{{ icon('alert') }}{% endif %}
+      </span>
+      <div class="act-why-titles">
+        <span class="act-eyebrow">Why it wasn’t swapped</span>
+        <h2 id="act-why-heading" class="act-why-title">{{ detail.why.title }}</h2>
+      </div>
+    </div>
+    <p class="act-why-body">{{ detail.why.explanation }}</p>
+    <p class="act-reassure">{{ icon('shield-on', 'act-reassure-icon') }}<span>{{ detail.why.original_status }}</span></p>
+    {% if detail.why.next_step %}
+    <p class="act-why-next">{{ detail.why.next_step }}</p>
+    {% endif %}
+    {% if detail.why.search_summary and detail.why.search_summary.candidates_total %}
+    <div class="act-search-note">
+      <span>Checked {{ detail.why.search_summary.candidates_total }} release{% if detail.why.search_summary.candidates_total != 1 %}s{% endif %}</span>
+      {% if detail.why.search_summary.smaller_count %} · <span>{{ detail.why.search_summary.smaller_count }} smaller</span>{% endif %}
+      {% if detail.why.search_summary.best_rejected_title %}
+      <div class="act-release-name act-search-sample">{{ detail.why.search_summary.best_rejected_title|breakable }}</div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  {# Layer 2B: What changed (Before -> After / Removed item) #}
+  <section class="card act-section" aria-labelledby="act-compare-heading">
+    <div class="card-head">
+      <h2 id="act-compare-heading" class="card-title">
+        {% if detail.outcome == 'swapped' %}What was swapped
+        {% elif detail.outcome == 'deleted' %}Removed item
+        {% elif detail.is_live %}Planned swap
+        {% else %}File status{% endif %}
+      </h2>
+    </div>
+
+    {% if detail.outcome == 'deleted' %}
+    <div class="act-file-card">
+      <span class="act-eyebrow">{{ detail.comparison.before.label }}</span>
+      <strong class="act-file-size">{% if detail.comparison.before.size_bytes %}{{ detail.comparison.before.size_bytes|size }}{% else %}0 B{% endif %}</strong>
+      {% if detail.comparison.before.badges %}
+      <div class="act-spec-pills">
+        {% for badge in detail.comparison.before.badges %}
+        <span class="act-spec-pill">{{ badge.label }}</span>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if detail.comparison.before.name %}
+      <p class="act-release-name">{{ detail.comparison.before.name|breakable }}</p>
+      {% endif %}
+    </div>
+    {% elif detail.outcome in ('failed', 'skipped') %}
+    <div class="act-compare-stack">
+      <div class="act-file-card">
+        <span class="act-eyebrow">{{ detail.comparison.before.label }}</span>
+        <strong class="act-file-size">{% if detail.comparison.before.size_bytes %}{{ detail.comparison.before.size_bytes|size }}{% else %}Size not recorded{% endif %}</strong>
+        {% if detail.comparison.before.badges %}
+        <div class="act-spec-pills">
+          {% for badge in detail.comparison.before.badges %}
+          <span class="act-spec-pill">{{ badge.label }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if detail.comparison.before.name %}
+        <p class="act-release-name">{{ detail.comparison.before.name|breakable }}</p>
+        {% endif %}
+      </div>
+      {% if detail.comparison.after.release_name or detail.comparison.after.size_bytes %}
+      <div class="act-file-card act-file-card-muted">
+        <span class="act-eyebrow">{{ detail.comparison.after.label }} (not kept)</span>
+        {% if detail.comparison.after.size_bytes %}
+        <strong class="act-file-size">{{ detail.comparison.after.size_bytes|size }}</strong>
+        {% endif %}
+        {% if detail.comparison.after.badges %}
+        <div class="act-spec-pills">
+          {% for badge in detail.comparison.after.badges %}
+          <span class="act-spec-pill">{{ badge.label }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if detail.comparison.after.release_name %}
+        <p class="act-release-name">{{ detail.comparison.after.release_name|breakable }}</p>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+    {% else %}
+    <div class="act-compare-grid">
+      <div class="act-file-card">
+        <span class="act-eyebrow">{{ detail.comparison.before.label }}</span>
+        <strong class="act-file-size">{% if detail.comparison.before.size_bytes %}{{ detail.comparison.before.size_bytes|size }}{% else %}—{% endif %}</strong>
+        {% if detail.comparison.before.badges %}
+        <div class="act-spec-pills">
+          {% for badge in detail.comparison.before.badges %}
+          <span class="act-spec-pill">{{ badge.label }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if detail.comparison.before.name %}
+        <p class="act-release-name">{{ detail.comparison.before.name|breakable }}</p>
+        {% endif %}
+      </div>
+
+      <span class="act-compare-arrow" aria-hidden="true">→</span>
+
+      <div class="act-file-card act-file-card-after">
+        <span class="act-eyebrow">{{ detail.comparison.after.label }}</span>
+        <strong class="act-file-size">{% if detail.comparison.after.size_bytes %}{{ detail.comparison.after.size_bytes|size }}{% else %}Pending{% endif %}</strong>
+        {% if detail.comparison.after.badges %}
+        <div class="act-spec-pills">
+          {% for badge in detail.comparison.after.badges %}
+          <span class="act-spec-pill act-spec-pill-ok">{{ badge.label }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% if detail.comparison.after.release_name %}
+        <p class="act-release-name">{{ detail.comparison.after.release_name|breakable }}</p>
+        {% else %}
+        <p class="act-release-muted">Release name not recorded</p>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+  </section>
+
+  {# Layer 2C: Services updated #}
+  <section class="card act-section" aria-labelledby="act-services-heading">
+    <div class="card-head">
+      <h2 id="act-services-heading" class="card-title">Services updated</h2>
+      <span class="card-sub">
+        {% if detail.services_updated_count %}{{ detail.services_updated_count }} updated{% else %}No library changes{% endif %}
+      </span>
+    </div>
+    <ul class="group act-services-list">
+      {% for svc in detail.services %}
+      <li class="act-service-row">
+        <span class="tile tile-outcome-{{ svc.tone }}" aria-hidden="true">{{ icon(svc.icon) }}</span>
+        <span class="act-service-text">
+          <span class="act-service-name">{{ svc.name }}</span>
+          <span class="act-service-detail">{{ svc.detail }}</span>
+        </span>
+        <span class="act-pill act-pill-{{ svc.tone }}">{{ svc.status_label }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  {# Layer 3: Progressive Disclosure (collapsed by default) #}
+  {% if detail.timeline or detail.episodes %}
+  <details class="card settings-disclose act-disclose">
+    <summary class="settings-disclose-head">
+      <span class="tile tile-plain" aria-hidden="true">{{ icon('clock') }}</span>
+      <span class="settings-disclose-text">
+        <span class="row-title">Timeline &amp; attempts</span>
+        <span class="settings-disclose-summary">
+          {{ detail.timeline|length }} event{% if detail.timeline|length != 1 %}s{% endif %}{% if detail.episodes %} · {{ detail.episodes|length }} episode{% if detail.episodes|length != 1 %}s{% endif %}{% endif %}
+        </span>
+      </span>
+      {{ icon('chevron', 'row-chevron disclosure') }}
+    </summary>
+    <div class="settings-disclose-body">
+      {% if detail.timeline %}
+      <ol class="act-timeline">
+        {% for step in detail.timeline %}
+        <li class="act-timeline-item">
+          <span class="act-timeline-dot act-dot-{{ step.tone }}" aria-hidden="true"></span>
+          <div class="act-timeline-content">
+            <div class="act-timeline-head">
+              <strong>{{ step.label }}</strong>
+              {% if step.formatted_time %}<span class="act-timeline-time">{{ step.formatted_time }}</span>{% endif %}
+            </div>
+            {% if step.detail %}<p class="act-timeline-detail">{{ step.detail|breakable }}</p>{% endif %}
+          </div>
+        </li>
+        {% endfor %}
+      </ol>
+      {% endif %}
+
+      {% if detail.episodes %}
+      <div class="act-episodes">
+        <h3 class="act-eyebrow">Episodes in this swap</h3>
+        <ul class="act-episodes-list">
+          {% for ep in detail.episodes %}
+          <li>
+            <span class="act-release-name">{{ ep.title|breakable }}</span>
+            {% if ep.infohash %}<span class="act-ep-hash">btih:{{ ep.infohash }}…</span>{% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+    </div>
+  </details>
+  {% endif %}
+
+  <details class="card settings-disclose act-disclose">
+    <summary class="settings-disclose-head">
+      <span class="tile tile-plain" aria-hidden="true">{{ icon('info') }}</span>
+      <span class="settings-disclose-text">
+        <span class="row-title">Technical details</span>
+        <span class="settings-disclose-summary">IDs, exact byte counts, file paths, and raw status</span>
+      </span>
+      {{ icon('chevron', 'row-chevron disclosure') }}
+    </summary>
+    <div class="settings-disclose-body">
+      <dl class="act-tech-list">
+        {% for pair in detail.technical %}
+        <div class="act-tech-row">
+          <dt>{{ pair.label }}</dt>
+          <dd class="{% if pair.mono %}act-mono{% endif %}">
+            {% if pair.breakable %}{{ pair.value|breakable }}{% else %}{{ pair.value }}{% endif %}
+          </dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </div>
+  </details>
+</div>
+{% endblock %}
+
+{% block overlays %}
+<div hidden data-replace-config
+     data-add="{{ url_for('preview.api_replace_add') }}"
+     data-status="{{ url_for('preview.api_replace_status') }}"
+     data-start="{{ url_for('preview.api_replace_start') }}"></div>
+{% endblock %}

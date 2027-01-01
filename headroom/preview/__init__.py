@@ -419,8 +419,24 @@ def _monitor():
     return current_app.config.get("HEADROOM_MONITOR")
 
 
+def _activity_view_index(mode):
+    view = None
+    if mode == "live":
+        cand = model._RUNTIME.get("view")
+        if isinstance(cand, dict):
+            view = cand
+    else:
+        try:
+            view = model.page_data("ready")
+        except Exception:
+            view = None
+    by_id, by_title = activity._build_view_lookup(view)
+    return view, by_id, by_title
+
+
 def _activity_data(mode, state: str = "ready"):
     snap = activity.snapshot(_cfg(), _store(), _monitor(), mode=mode, state=state)
+    _view, by_id, by_title = _activity_view_index(mode)
     href_map = {
         "fixes": url_for("preview.fixes_page"),
         "older": url_for("preview.reclaim_look", kind="older"),
@@ -429,7 +445,26 @@ def _activity_data(mode, state: str = "ready"):
         "overview": url_for("preview.overview"),
     }
     for item in snap.get("in_progress") or []:
-        item["href"] = href_map.get(item.get("href_kind") or "", url_for("preview.activity_page"))
+        if item.get("kind") == "swap" and item.get("id"):
+            item["href"] = url_for("preview.activity_detail", entry_kind="swap", detail_key=item["id"])
+        else:
+            item["href"] = href_map.get(item.get("href_kind") or "", url_for("preview.activity_page"))
+    for item in snap.get("reclaimed_recent") or []:
+        ek = item.get("entry_kind") or ("swap" if item.get("kind") == "swap" else "delete")
+        dk = item.get("detail_key") or item.get("id") or ""
+        if dk:
+            item["detail_url"] = url_for("preview.activity_detail", entry_kind=ek, detail_key=dk)
+        else:
+            item["detail_url"] = url_for("preview.activity_page")
+        lookup = None
+        if ek == "swap":
+            lookup = by_id.get(str(item.get("id") or "")) or by_title.get(str(item.get("title") or "").strip().lower())
+        if lookup:
+            item["poster_url"] = _poster_url(lookup["poster_key"]) if lookup.get("poster_key") else ""
+            item["media_kind"] = lookup.get("kind") or item.get("media_kind") or "movie"
+        else:
+            item.setdefault("poster_url", "")
+            item.setdefault("media_kind", "show" if str(item.get("id") or "").startswith(("season-", "show-")) else "movie")
     return snap
 
 
@@ -634,6 +669,46 @@ def api_activity():
     mode = library.source_of(_cfg())
     state = _state()
     return jsonify(_activity_data(mode, state))
+
+
+def _load_activity_detail(mode, entry_kind, detail_key):
+    kind = str(entry_kind or "").strip().lower()
+    if kind not in ("swap", "delete"):
+        return None
+    view, _by_id, _by_title = _activity_view_index(mode)
+    detail = activity.item_detail(_cfg(), _store(), view, kind, detail_key, mode=mode)
+    if detail is None:
+        return None
+    detail["poster_url"] = _poster_url(detail["poster_key"]) if detail.get("poster_key") else ""
+    detail["links"] = model.entry_links(
+        {"kind": detail.get("media_kind") or "movie", "links_src": detail.get("links_src") or {}},
+        model.link_settings(_cfg()),
+    )
+    return detail
+
+
+@bp.route("/activity/<entry_kind>/<path:detail_key>")
+def activity_detail(entry_kind, detail_key):
+    if str(entry_kind or "").strip().lower() not in ("swap", "delete"):
+        abort(404)
+    context = _base_context("activity")
+    detail = _load_activity_detail(context["source"], entry_kind, detail_key)
+    if detail is None:
+        abort(404)
+    context["detail"] = detail
+    context["back_url"] = url_for("preview.activity_page")
+    return render_template("preview/activity_detail.html", **context)
+
+
+@bp.route("/api/activity/item/<entry_kind>/<path:detail_key>")
+def api_activity_detail(entry_kind, detail_key):
+    if str(entry_kind or "").strip().lower() not in ("swap", "delete"):
+        abort(404)
+    mode, _err = _prepare()
+    detail = _load_activity_detail(mode, entry_kind, detail_key)
+    if detail is None:
+        abort(404)
+    return jsonify(detail)
 
 
 def _reclaim_page(sub="ranked"):

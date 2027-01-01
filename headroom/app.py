@@ -142,6 +142,7 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
             "preview.reclaim_never": ("Never watched", "reclaim"),
             "preview.fixes_page": ("Library fixes", "fixes"),
             "preview.activity_page": ("Activity", "activity"),
+            "preview.activity_detail": ("Activity", "activity"),
             "preview.settings": ("Settings", "settings"),
             "preview.oversized": ("Oversized", "reclaim"),
             "preview.storage": ("Files", "storage"),
@@ -153,6 +154,10 @@ def create_app(cfg: Config, store: Store, monitor: Monitor) -> Flask:
             return None
         if request.endpoint == "preview.reclaim" and request.args.get("view") == "never":
             return None
+        if request.endpoint == "preview.activity_detail":
+            entry_kind = ((request.view_args or {}).get("entry_kind") or "").strip().lower()
+            if entry_kind not in ("swap", "delete"):
+                return None
         if request.endpoint == "preview.reclaim_look":
             from .preview import LOOK_SUB, LOOK_VIEWS
             kind = (request.view_args or {}).get("kind")

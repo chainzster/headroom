@@ -285,6 +285,28 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
                 freed += int(item["bytes"])
                 if store is not None:
                     try:
+                        log_ts = int(time.time())
+                        svc_map: Dict[str, Dict[str, Any]] = {}
+                        if handler == "plex" or (not handler and item["kind"] == "movie" and str(item["id"]).startswith(("plex-", "disk-", "copy-", "tvcopy-"))):
+                            svc_map["filesystem"] = {"status": "updated", "detail": "Deleted file from disk", "ts": log_ts}
+                        elif handler == "radarr" or (not handler and item["kind"] == "movie"):
+                            svc_map["radarr"] = {"status": "updated", "detail": "Deleted movie and files", "ts": log_ts}
+                        elif handler == "sonarr_series" or (not handler and item["whole"]):
+                            svc_map["sonarr"] = {"status": "updated", "detail": "Deleted series and files", "ts": log_ts}
+                        else:
+                            n_seasons = len(item.get("seasons") or [])
+                            svc_map["sonarr"] = {
+                                "status": "updated",
+                                "detail": "Deleted %d season%s and files" % (n_seasons, "" if n_seasons == 1 else "s"),
+                                "ts": log_ts,
+                            }
+                        if item.get("torrents") and getattr(cfg, "tr_enabled", False):
+                            svc_map["transmission"] = {"status": "updated", "detail": "Removed associated torrent(s)", "ts": log_ts}
+                        if getattr(cfg, "plex_url", "") or (getattr(cfg, "plex_token", "") or "").strip():
+                            svc_map["plex"] = {"status": "updated", "detail": "Library refreshed and trash emptied", "ts": log_ts}
+                        else:
+                            svc_map["plex"] = {"status": "unchanged", "detail": "Plex not configured", "ts": log_ts}
+                        svc_map["headroom"] = {"status": "updated", "detail": "Removed from library view", "ts": log_ts}
                         store.add_reclaim_log({
                             "id": item["id"],
                             "title": item["title"],
@@ -292,7 +314,12 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
                             "bytes": int(item.get("bytes") or 0),
                             "action": item.get("handler") or item.get("kind") or "delete",
                             "seasons": len(item.get("seasons") or []),
-                            "ts": int(time.time()),
+                            "path": str(item.get("path") or ""),
+                            "quality": str(item.get("quality") or ""),
+                            "codec": str(item.get("codec") or ""),
+                            "year": item.get("year"),
+                            "services": svc_map,
+                            "ts": log_ts,
                         })
                     except Exception:
                         log.warning("Could not record reclaim log for %s", item.get("id"))
@@ -685,6 +712,7 @@ def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
             freed += int(item.get("bytes") or 0)
             if store is not None:
                 try:
+                    log_ts = int(time.time())
                     store.add_reclaim_log({
                         "id": item["id"],
                         "title": item.get("name") or item["id"],
@@ -692,7 +720,12 @@ def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
                         "bytes": int(item.get("bytes") or 0),
                         "action": "delete_partial",
                         "seasons": 0,
-                        "ts": int(time.time()),
+                        "path": str(raw_path or ""),
+                        "services": {
+                            "filesystem": {"status": "updated", "detail": "Deleted incomplete file from disk", "ts": log_ts},
+                            "headroom": {"status": "updated", "detail": "Removed from Incomplete list", "ts": log_ts},
+                        },
+                        "ts": log_ts,
                     })
                 except Exception:
                     log.warning("Could not record reclaim log for %s", item.get("id"))

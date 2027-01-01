@@ -1010,13 +1010,34 @@ class Store:
     def reclaim_log(self, limit: Optional[int] = 100) -> List[Dict]:
         with self._connect() as db:
             if limit is None:
-                rows = db.execute("SELECT json FROM reclaim_log ORDER BY id DESC").fetchall()
+                rows = db.execute("SELECT id, json FROM reclaim_log ORDER BY id DESC").fetchall()
             else:
                 rows = db.execute(
-                    "SELECT json FROM reclaim_log ORDER BY id DESC LIMIT ?",
+                    "SELECT id, json FROM reclaim_log ORDER BY id DESC LIMIT ?",
                     (int(limit),),
                 ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        out: List[Dict] = []
+        for row in rows:
+            entry = json.loads(row[1])
+            if isinstance(entry, dict):
+                entry["log_id"] = int(row[0])
+                out.append(entry)
+        return out
+
+    def reclaim_log_one(self, log_id: int) -> Optional[Dict]:
+        try:
+            rid = int(log_id)
+        except (TypeError, ValueError):
+            return None
+        with self._connect() as db:
+            row = db.execute("SELECT id, json FROM reclaim_log WHERE id = ?", (rid,)).fetchone()
+        if not row:
+            return None
+        entry = json.loads(row[1])
+        if not isinstance(entry, dict):
+            return None
+        entry["log_id"] = int(row[0])
+        return entry
 
     def fix_log(self, limit: Optional[int] = 40) -> List[Dict]:
         with self._connect() as db:

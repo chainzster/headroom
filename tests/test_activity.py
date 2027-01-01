@@ -293,3 +293,334 @@ def test_store_wal_pragmas_and_background_checkpoint(tmp_path):
     assert store._closed is True
     assert store._ckpt_thread is None or not store._ckpt_thread.is_alive()
 
+
+def test_activity_full_log_includes_all_outcomes_and_dismissed_without_cap(tmp_path):
+    app, cfg, store, _mon = _make_app(tmp_path)
+    client = app.test_client()
+    try:
+        # Seed 50 mixed entries (> old 40 cap): 20 swapped, 15 deleted, 8 failed (incl dismissed), 7 skipped (incl dismissed)
+        for i in range(20):
+            store.save_replace_job(f"movie-sw-{i}", {
+                "state": "grabbed",
+                "title": f"Swapped Film {i}",
+                "current_bytes": 10 * G,
+                "new_bytes": 4 * G,
+                "saved_bytes": 6 * G,
+                "message": "Swapped · saved 6.0 GB",
+                "at": 1000 + i,
+            })
+        for i in range(15):
+            store.add_reclaim_log({
+                "id": f"movie-del-{i}",
+                "title": f"Deleted Film {i}",
+                "kind": "movie",
+                "bytes": 2 * G,
+                "action": "radarr",
+                "ts": 2000 + i,
+            })
+        for i in range(8):
+            store.save_replace_job(f"movie-fail-{i}", {
+                "state": "failed",
+                "background": True,
+                "title": f"Failed Film {i}",
+                "message": "The download failed. The current file was left in place.",
+                "dismissed": i < 4,
+                "at": 3000 + i,
+            })
+        for i in range(7):
+            store.save_replace_job(f"movie-skip-{i}", {
+                "state": "no_release",
+                "background": True,
+                "title": f"Skipped Film {i}",
+                "message": "No smaller release found",
+                "dismissed": i < 3,
+                "at": 4000 + i,
+            })
+
+        snap = activity.snapshot(cfg, store, mode="live", state="ready")
+        s = snap["summary"]
+        assert s["swapped_count"] == 20
+        assert s["deleted_count"] == 15
+        assert s["reclaimed_count"] == 35
+        assert s["failed_swap_count"] == 8
+        assert s["skipped_swap_count"] == 7
+        assert s["not_swapped_count"] == 15
+        assert s["history_count"] == 50
+        assert len(snap["reclaimed_recent"]) == 50
+        assert s["space_saved_bytes"] == (20 * 6 * G) + (15 * 2 * G)
+
+        # Verify page renders filter tabs, all 50 clickable detail rows, and no duplicate swap_attention under Fixed.
+        html = client.get("/headroom/activity?_full=1").data.decode("utf-8")
+        assert "data-activity-filter" in html
+        assert 'data-filter="not_swapped"' in html
+        assert "50 entries" in html
+        assert "/headroom/activity/swap/movie-sw-0" in html
+        assert "/headroom/activity/swap/movie-fail-0" in html  # dismissed still shown!
+        assert "/headroom/activity/swap/movie-skip-0" in html  # dismissed still shown!
+        assert "/headroom/activity/delete/" in html
+        assert "Needs attention" not in html
+    finally:
+        store.close()
+
+
+def test_activity_detail_views_redaction_and_errors(tmp_path):
+    app, cfg, store, _mon = _make_app(tmp_path)
+    client = app.test_client()
+    try:
+        # 1. Legacy completed swap (no recorded services -> Plex honestly marked Not recorded)
+        store.save_replace_job("movie-leg", {
+            "state": "grabbed",
+            "background": True,
+            "efficient": True,
+            "swap": False,
+            "title": "Legacy Movie",
+            "current_bytes": 14 * G,
+            "new_bytes": 4 * G,
+            "saved_bytes": 10 * G,
+            "release_title": "Legacy.Movie.2024.1080p.WEB-DL.DDP5.1.H.265-NTb",
+            "message": "Swapped · saved 10.0 GB",
+            "at": 1700000000,
+            "finished_at": 1700000600,
+        })
+        # 2. Modern completed swap WITH services recorded & magnet containing secret passkey + XSS title
+        magnet = (
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+            "&dn=%3Cscript%3Ealert(1)%3C%2Fscript%3E.2025.2160p.HEVC.DV.Atmos-FLUX"
+            "&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3DSUPERSECRET999"
+        )
+        store.save_replace_job("movie-sec", {
+            "state": "grabbed",
+            "background": True,
+            "swap": True,
+            "title": "<script>alert(1)</script> Secret Film",
+            "current_bytes": 25 * G,
+            "new_bytes": 10 * G,
+            "saved_bytes": 15 * G,
+            "guid": magnet,
+            "release_title": "Secret.Film.2025.2160p.WEB-DL.HEVC.DV.Atmos-FLUX",
+            "release_indexer": "ProwlarrIndexer",
+            "release_cf_score": 1200,
+            "release_seeders": 42,
+            "services": {
+                "radarr": {"status": "updated", "detail": "Imported replacement and removed old file", "ts": 1700001100},
+                "plex": {"status": "updated", "detail": "Library refreshed and stale entries emptied", "ts": 1700001120},
+                "headroom": {"status": "updated", "detail": "Library cache updated", "ts": 1700001105},
+            },
+            "at": 1700001000,
+            "finished_at": 1700001100,
+        })
+        # 3. Skipped (no_release) swap with quality guardrail reason
+        store.save_replace_job("movie-skip", {
+            "state": "no_release",
+            "background": True,
+            "efficient": True,
+            "title": "Quality Protected Film",
+            "current_bytes": 8 * G,
+            "message": "Only low-bitrate releases available",
+            "search_summary": {
+                "candidates_total": 12,
+                "smaller_count": 3,
+                "rejected_reasons": ["Only low-bitrate releases available"],
+                "best_rejected_title": "Quality.Film.1080p.x265-MeGusta",
+                "best_rejected_bytes": 1 * G,
+            },
+            "at": 1700002000,
+            "finished_at": 1700002050,
+        })
+        # 4. Failed Plex-only swap (can_add)
+        store.save_replace_job("plex-only-1", {
+            "state": "no_release",
+            "background": True,
+            "title": "Plex Only Film",
+            "message": "Add this film to Radarr before replacing it.",
+            "can_add": True,
+            "at": 1700002500,
+        })
+        # 5. In-progress swap
+        store.save_replace_job("season-9-1", {
+            "state": "downloading",
+            "background": True,
+            "efficient": True,
+            "title": "Active Show S1",
+            "current_bytes": 12 * G,
+            "release_bytes": 5 * G,
+            "saved_bytes": 7 * G,
+            "download_status": {"progress": 64},
+            "episode_releases": [
+                {"episode_id": 101, "title": "Active.Show.S01E01.1080p.x265-GRP", "guid": magnet},
+            ],
+            "at": 1700003000,
+        })
+        # 6. Deleted item
+        store.add_reclaim_log({
+            "id": "movie-gone",
+            "title": "Removed Classic",
+            "kind": "movie",
+            "bytes": 5 * G,
+            "action": "radarr",
+            "path": "/media/movies/Removed Classic (1999)/Removed.Classic.mkv",
+            "quality": "Bluray-1080p",
+            "codec": "H.264",
+            "services": {
+                "radarr": {"status": "updated", "detail": "Deleted movie and files", "ts": 1700004000},
+                "plex": {"status": "updated", "detail": "Library refreshed and trash emptied", "ts": 1700004005},
+                "headroom": {"status": "updated", "detail": "Removed from library view", "ts": 1700004001},
+            },
+            "ts": 1700004000,
+        })
+        del_id = store.reclaim_log(limit=1)[0]["log_id"]
+
+        # Legacy completed swap page
+        r_leg = client.get("/headroom/activity/swap/movie-leg?_full=1")
+        assert r_leg.status_code == 200
+        h_leg = r_leg.data.decode("utf-8")
+        assert "Not recorded" in h_leg
+        assert "NTb" in h_leg
+        assert "WEB-DL" in h_leg
+        assert "71%" in h_leg
+        assert "<details class=\"card settings-disclose act-disclose\">" in h_leg
+        assert "<details class=\"card settings-disclose act-disclose\" open" not in h_leg
+
+        # Secret redaction + XSS check on HTML & JSON
+        r_sec_html = client.get("/headroom/activity/swap/movie-sec?_full=1")
+        assert r_sec_html.status_code == 200
+        h_sec = r_sec_html.data.decode("utf-8")
+        assert "SUPERSECRET999" not in h_sec
+        assert "tracker.example" not in h_sec
+        assert "magnet:?" not in h_sec
+        assert "<script>alert(1)</script>" not in h_sec
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in h_sec
+        assert "btih:0123456789ab" in h_sec
+        assert "Library refreshed and stale entries emptied" in h_sec
+
+        r_sec_api = client.get("/headroom/api/activity/item/swap/movie-sec")
+        assert r_sec_api.status_code == 200
+        raw_api = r_sec_api.data.decode("utf-8")
+        assert "SUPERSECRET999" not in raw_api
+        assert "tracker.example" not in raw_api
+        assert "magnet:?" not in raw_api
+        data_sec = json.loads(raw_api)
+        assert data_sec["outcome"] == "swapped"
+        assert data_sec["services_updated_count"] == 3
+
+        # Skipped quality guardrail page
+        r_skip = client.get("/headroom/activity/swap/movie-skip?_full=1")
+        assert r_skip.status_code == 200
+        h_skip = r_skip.data.decode("utf-8")
+        assert "Why it wasn’t swapped" in h_skip
+        assert "Your original file is still in place and untouched." in h_skip
+        assert "Try swap again" in h_skip
+        assert "Quality.Film.1080p.x265-MeGusta" in h_skip.replace("<wbr>", "")
+
+        # Can-add Plex-only page
+        r_add = client.get("/headroom/activity/swap/plex-only-1?_full=1")
+        assert r_add.status_code == 200
+        assert "Add to Radarr" in r_add.data.decode("utf-8")
+
+        # In-progress swap page (live polling flag + episode guid redaction)
+        r_live = client.get("/headroom/activity/swap/season-9-1?_full=1")
+        assert r_live.status_code == 200
+        h_live = r_live.data.decode("utf-8")
+        assert 'data-activity-detail-live="1"' in h_live
+        assert "64%" in h_live
+        assert "SUPERSECRET999" not in h_live
+        assert "tracker.example" not in h_live
+
+        # Delete detail page
+        r_del = client.get(f"/headroom/activity/delete/{del_id}?_full=1")
+        assert r_del.status_code == 200
+        h_del = r_del.data.decode("utf-8")
+        assert "Removed Classic" in h_del
+        assert "Bluray-1080p" in h_del
+        assert "Deleted movie and files" in h_del
+
+        # Loading shell for detail page
+        skel = client.get("/headroom/activity/swap/movie-leg", headers={"Accept": "text/html", "Sec-Fetch-Mode": "navigate"})
+        assert skel.status_code == 200
+        assert b"data-skeleton" in skel.data
+
+        # 404 checks
+        assert client.get("/headroom/activity/swap/nonexistent?_full=1").status_code == 404
+        assert client.get("/headroom/activity/delete/99999?_full=1").status_code == 404
+        assert client.get("/headroom/activity/other/abc?_full=1").status_code == 404
+        assert client.get("/headroom/api/activity/item/swap/nonexistent").status_code == 404
+        assert client.get("/headroom/api/activity/item/other/abc").status_code == 404
+    finally:
+        store.close()
+
+
+def test_activity_detail_requires_auth_when_enabled(tmp_path):
+    app, _cfg, store, _mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    try:
+        store.save_replace_job("movie-1", {"state": "grabbed", "title": "Protected", "message": "Swapped"})
+        r_html = client.get("/headroom/activity/swap/movie-1", follow_redirects=False)
+        assert r_html.status_code == 302
+        assert "/headroom/login" in r_html.headers.get("Location", "")
+        r_api = client.get("/headroom/api/activity/item/swap/movie-1")
+        assert r_api.status_code == 401
+    finally:
+        store.close()
+
+
+def test_service_audit_trail_recording_in_replace_and_removal(tmp_path):
+    from headroom import plex, replace
+    _app, cfg, store, _mon = _make_app(tmp_path, live=True)
+    try:
+        # 1. _complete_swap records radarr/headroom updated and plex pending
+        job = {"title": "Film", "current_bytes": 10 * G}
+        replace._complete_swap(job, 4 * G, item_id="movie-42")
+        assert job["finished_at"] > 0
+        assert job["services"]["radarr"]["status"] == "updated"
+        assert job["services"]["headroom"]["status"] == "updated"
+        assert job["services"]["plex"]["status"] == "pending"
+        store.save_replace_job("movie-42", job)
+
+        # 2. _refresh_plex_after_swap updates persisted plex service status synchronously in test
+        class SyncThread:
+            def __init__(self, target, **kwargs):
+                self._target = target
+            def start(self):
+                self._target()
+
+        with patch.object(library, "source_of", return_value="live"), \
+             patch.object(fixes, "plex_access", return_value=("http://plex.local", "tok")), \
+             patch.object(plex, "safe_refresh_and_empty_trash", return_value=True), \
+             patch.object(replace.threading, "Thread", SyncThread):
+            replace._refresh_plex_after_swap(cfg, "movie-42", store=store)
+        saved = store.replace_jobs()["movie-42"]
+        assert saved["services"]["plex"]["status"] == "updated"
+
+        # 3. _bg_one no_release persists search_summary and honest services
+        store.save_replace_job("movie-43", {
+            "background": True, "state": "queued", "title": "Skipped", "at": int(import_time := __import__("time").time()),
+            "swap": False, "efficient": True,
+        })
+        fake_found = {
+            "current_bytes": 8 * G,
+            "runtime_min": 100,
+            "releases": [{
+                "title": "Skipped.1080p.x265-MeGusta",
+                "bytes": 1 * G,
+                "saved_bytes": 7 * G,
+                "guid": "g-1",
+                "indexer_id": 1,
+                "custom_format_score": -100,
+            }],
+        }
+        with patch.object(library, "source_of", return_value="live"), \
+             patch.object(replace, "search", return_value=fake_found), \
+             patch.object(replace, "_notify"):
+            replace._bg_one(cfg, store, "movie-43")
+        skipped = store.replace_jobs()["movie-43"]
+        assert skipped["state"] == "no_release"
+        assert skipped["search_summary"]["candidates_total"] == 1
+        assert skipped["search_summary"]["smaller_count"] == 1
+        assert skipped["services"]["radarr"]["status"] == "checked"
+        assert skipped["services"]["plex"]["status"] == "unchanged"
+        assert skipped["services"]["headroom"]["status"] == "updated"
+        assert import_time > 0
+    finally:
+        store.close()
+
+

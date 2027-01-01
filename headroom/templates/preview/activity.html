@@ -4,7 +4,7 @@
 
 {% block content %}
 <div data-activity-root data-url="{{ url_for('preview.api_activity') }}">
-{{ page_head('Activity', 'Running tasks and everything Headroom has fixed and reclaimed.') }}
+{{ page_head('Activity', 'Running tasks and the full log of everything Headroom has swapped, skipped, fixed, and reclaimed.') }}
 
 <section class="card" aria-labelledby="in-progress-title" data-activity-running>
   <div class="card-head">
@@ -73,22 +73,63 @@
 <section class="card" aria-labelledby="reclaimed-title">
   <div class="card-head">
     <h2 id="reclaimed-title" class="card-title">Reclaimed &amp; swapped</h2>
-    <span class="card-sub" data-reclaimed-meta>{% if activity.summary.reclaimed_count %}{{ activity.summary.reclaimed_count }} items · {{ activity.summary.space_saved_bytes|size }}{% else %}None yet{% endif %}</span>
+    <span class="card-sub" data-reclaimed-meta>{% if activity.summary.history_count %}{{ activity.summary.history_count }} entries · {{ activity.summary.space_saved_bytes|size }} saved{% else %}None yet{% endif %}</span>
   </div>
-  <ul class="group" data-activity-reclaimed-list{% if not activity.reclaimed_recent %} hidden{% endif %}>
+  {% if activity.reclaimed_recent %}
+  <div class="act-filter-seg" role="tablist" aria-label="Filter reclaimed and swapped log" data-activity-filter>
+    <button type="button" role="tab" aria-selected="true" class="act-seg-btn is-active" data-filter="all">
+      <span>All</span><span class="act-seg-count" data-filter-count="all">{{ activity.summary.history_count }}</span>
+    </button>
+    <button type="button" role="tab" aria-selected="false" class="act-seg-btn" data-filter="swapped">
+      <span>Swapped</span><span class="act-seg-count" data-filter-count="swapped">{{ activity.summary.swapped_count }}</span>
+    </button>
+    <button type="button" role="tab" aria-selected="false" class="act-seg-btn" data-filter="deleted">
+      <span>Deleted</span><span class="act-seg-count" data-filter-count="deleted">{{ activity.summary.deleted_count }}</span>
+    </button>
+    <button type="button" role="tab" aria-selected="false" class="act-seg-btn" data-filter="not_swapped">
+      <span>Not swapped</span><span class="act-seg-count" data-filter-count="not_swapped">{{ activity.summary.not_swapped_count }}</span>
+    </button>
+  </div>
+  {% endif %}
+  <ul class="group activity-log-list" data-activity-reclaimed-list{% if not activity.reclaimed_recent %} hidden{% endif %}>
     {% for item in activity.reclaimed_recent %}
-    <li class="row activity-history-row">
-      <span class="tile tile-plain">{{ icon('oversized' if item.kind == 'swap' else 'reclaim') }}</span>
-      <span class="row-text">
-        <span class="row-title">{{ item.title }}</span>
-        <span class="row-sub">{{ item.detail }}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
-      </span>
-      {% if item.saved_bytes %}<span class="row-value">+{{ item.saved_bytes|size }}</span>{% endif %}
+    <li data-log-bucket="{{ item.filter_bucket }}" data-log-outcome="{{ item.outcome }}">
+      <a class="row activity-log-row" href="{{ item.detail_url }}">
+        {% if item.poster_url %}
+        <span class="act-thumb" aria-hidden="true">
+          {{ icon('movie' if item.media_kind != 'show' else 'season') }}
+          <img src="{{ item.poster_url }}" alt="" loading="lazy" width="34" height="51">
+        </span>
+        {% else %}
+        <span class="tile tile-outcome-{{ item.tone }}" aria-hidden="true">
+          {% if item.outcome == 'swapped' %}{{ icon('oversized') }}
+          {% elif item.outcome == 'deleted' %}{{ icon('reclaim') }}
+          {% elif item.outcome == 'skipped' %}{{ icon('info') }}
+          {% else %}{{ icon('alert') }}{% endif %}
+        </span>
+        {% endif %}
+        <span class="row-text">
+          <span class="row-title activity-row-head">
+            <span class="act-row-title-text">{{ item.title }}</span>
+            <span class="act-pill act-pill-{{ item.tone }}">{{ item.status_label }}</span>
+          </span>
+          <span class="row-sub">{{ item.detail }}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
+        </span>
+        <span class="act-row-trail">
+          {% if item.saved_bytes %}
+          <span class="row-value act-val-saved">+{{ item.saved_bytes|size }}</span>
+          {% elif item.outcome in ('skipped', 'failed') %}
+          <span class="row-value act-val-muted">Kept</span>
+          {% endif %}
+        </span>
+        {{ icon('chevron', 'row-chevron') }}
+      </a>
     </li>
     {% endfor %}
   </ul>
+  <p class="act-filter-empty" data-activity-filter-empty hidden>No entries match this filter.</p>
   <div data-activity-reclaimed-empty{% if activity.reclaimed_recent %} hidden{% endif %}>
-    {{ state_panel('empty', 'Nothing reclaimed yet', 'Completed swaps and deleted titles will be summarised here.', glyph='check') }}
+    {{ state_panel('empty', 'Nothing reclaimed yet', 'Swaps, skipped checks, failures, and deleted titles will appear here.', glyph='check') }}
   </div>
 </section>
 
@@ -112,22 +153,13 @@
     {{ state_panel('empty', 'Nothing fixed yet', 'Completed Library fixes will appear here.', glyph='check') }}
   </div>
 
-  {% if activity.attention_count %}
+  {% if activity.fix_attention %}
   <details class="fix-decision activity-attention">
     <summary class="fix-decision-summary">
       <span>Needs attention</span>
-      <span class="nav-count">{{ activity.attention_count }}</span>
+      <span class="nav-count">{{ activity.fix_attention|length }}</span>
     </summary>
     <ul class="group">
-      {% for item in activity.swap_attention %}
-      <li class="row activity-history-row">
-        <span class="tile tile-plain">{{ icon('alert') }}</span>
-        <span class="row-text">
-          <span class="row-title">{{ item.title }}</span>
-          <span class="row-sub">Swap · {{ item.state }}{% if item.detail %} · {{ item.detail }}{% endif %}{% if item.ts %} · {{ item.ts|ago }}{% endif %}</span>
-        </span>
-      </li>
-      {% endfor %}
       {% for item in activity.fix_attention %}
       <li class="row activity-history-row">
         <span class="tile tile-plain">{{ icon('alert') }}</span>

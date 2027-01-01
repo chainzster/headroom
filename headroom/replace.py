@@ -1013,17 +1013,41 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
     }]
 
 
+def _media_service_name(item_id: str) -> str:
+    return "sonarr" if str(item_id).startswith(("season-", "show-")) else "radarr"
+
+
+def _record_service(job: Dict[str, Any], service: str, status: str, detail: str,
+                    ts: Optional[int] = None) -> None:
+    services = job.get("services")
+    if not isinstance(services, dict):
+        services = {}
+    else:
+        services = dict(services)
+    services[str(service)] = {
+        "status": str(status),
+        "detail": str(detail),
+        "ts": int(ts if ts is not None else time.time()),
+    }
+    job["services"] = services
+
+
 def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
          episodes: Optional[List[Dict]] = None) -> Dict[str, Any]:
     entry = _entry(item_id)
     if str(item_id).startswith("plex-"):
         raise ReplaceError("Add this film to Radarr before replacing it.")
     current = int(entry.get("bytes") or 0)
-    job = {
+    now = int(time.time())
+    job: Dict[str, Any] = {
         "state": "grabbing",
         "title": entry.get("title"),
-        "at": int(time.time()),
+        "at": now,
+        "started_at": now,
         "current_bytes": current,
+        "original_quality": str(entry.get("quality") or ""),
+        "original_codec": str(entry.get("codec") or ""),
+        "original_path": str(entry.get("path") or ""),
         "guid": guid,
         "indexer_id": indexer_id,
     }
@@ -1032,9 +1056,15 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
         job["episode_file_ids"] = [int(r["episode_file_id"]) for r in episodes if r.get("episode_file_id") is not None]
     previous = dict((store.replace_jobs() if store is not None else {}).get(item_id) or {})
     if previous.get("background"):
-        for key in ("background", "swap", "efficient", "notified", "saved_bytes", "release_bytes", "release_title"):
-            if key in previous:
-                job[key] = previous[key]
+        for key in (
+            "background", "swap", "efficient", "swap_mode", "notified", "started_at",
+            "saved_bytes", "release_bytes", "release_title",
+            "release_quality", "release_codec", "release_resolution",
+            "release_indexer", "release_group", "release_seeders", "release_cf_score",
+            "original_quality", "original_codec", "original_path", "services",
+        ):
+            if key in previous and previous[key] not in (None, ""):
+                job[key] = dict(previous[key]) if key == "services" and isinstance(previous[key], dict) else previous[key]
         if previous.get("title"):
             job["title"] = previous["title"]
     if library.source_of(cfg) != "live":
@@ -1044,6 +1074,7 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
             store.save_replace_job(item_id, job)
         return {"ok": True, "pending": False, "fixture": True, "state": "grabbed",
                 "message": job["message"]}
+    media_svc = _media_service_name(item_id)
     grabbed_ep_ids: List[int] = []
     try:
         grabbed_ep_ids = _grab_release(cfg, item_id, guid, indexer_id, episodes)
@@ -1052,12 +1083,21 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
             failed = dict(job)
             if grabbed_ep_ids:
                 failed["grabbed_episode_ids"] = grabbed_ep_ids
+            fail_ts = int(time.time())
+            _record_service(failed, media_svc, "failed", "Grab rejected: %s" % exc, fail_ts)
+            _record_service(failed, "plex", "unchanged", "Library file untouched", fail_ts)
+            _record_service(failed, "headroom", "updated", "Recorded failure; original file kept", fail_ts)
             failed.update({"state": "failed",
+                           "finished_at": fail_ts,
                            "message": "The grab failed, so the current file was left in place."})
             store.save_replace_job(item_id, failed)
         raise ReplaceError("The grab failed, so the current file was left in place. %s" % exc, 502) from None
     if grabbed_ep_ids:
         job["grabbed_episode_ids"] = grabbed_ep_ids
+    grab_ts = int(time.time())
+    _record_service(job, media_svc, "updated", "Grabbed replacement release", grab_ts)
+    if getattr(cfg, "tr_enabled", False):
+        _record_service(job, "transmission", "updated", "Sent to download client", grab_ts)
     if job.get("background"):
         grabbed_at = time.time()
         job.update(grabbed_at=grabbed_at, attempt=1)
@@ -1227,11 +1267,11 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
         entry = {"id": item_id, "title": job.get("title") or item_id,
                  "bytes": current, "kind": "season" if item_id.startswith("season-") else "movie"}
     if now_bytes and current and now_bytes < current:
-        _complete_swap(job, now_bytes)
+        _complete_swap(job, now_bytes, item_id=item_id)
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
-        _refresh_plex_after_swap(cfg, item_id)
+        _refresh_plex_after_swap(cfg, item_id, store=store)
         return True
     queued = _queue_rows(cfg, item_id)
     queued = [row for row in queued if _match_queue_download(row, job)]
@@ -1244,7 +1284,11 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
         return False
     if any(_queue_failed(row) for row in queued):
         job["state"] = "failed"
+        job["finished_at"] = int(time.time())
         job["message"] = "The download failed. The current file was left in place."
+        _record_service(job, _media_service_name(item_id), "failed", "Download failed in queue")
+        _record_service(job, "plex", "unchanged", "Library file untouched")
+        _record_service(job, "headroom", "updated", "Recorded failure; original file kept")
         store.save_replace_job(item_id, job)
         return True
     ready = [row for row in queued if _download_ready(row)]
@@ -1268,11 +1312,11 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
             except ServiceError:
                 after = 0
             if after and current and after < current:
-                _complete_swap(job, after)
+                _complete_swap(job, after, item_id=item_id)
                 store.save_replace_job(item_id, job)
                 library.invalidate()
                 library.mark_dirty(store, "library")
-                _refresh_plex_after_swap(cfg, item_id)
+                _refresh_plex_after_swap(cfg, item_id, store=store)
                 return True
             attempts = int(job.get("import_retries") or 0) + 1
             job["import_retries"] = attempts
@@ -1283,10 +1327,18 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
                 return False
             job["message"] = "The replacement downloaded, but the import could not be confirmed. %s" % exc
             job["state"] = "failed"
+            job["finished_at"] = int(time.time())
+            _record_service(job, _media_service_name(item_id), "failed", "Import could not be confirmed: %s" % exc)
+            _record_service(job, "plex", "unchanged", "Library file untouched")
+            _record_service(job, "headroom", "updated", "Recorded failure; original file kept")
             store.save_replace_job(item_id, job)
             return True
         job["state"] = "failed"
+        job["finished_at"] = int(time.time())
         job["message"] = "The replacement downloaded, but it could not be imported. The current file was left in place. %s" % exc
+        _record_service(job, _media_service_name(item_id), "failed", "Import failed: %s" % exc)
+        _record_service(job, "plex", "unchanged", "Library file untouched")
+        _record_service(job, "headroom", "updated", "Recorded failure; original file kept")
         store.save_replace_job(item_id, job)
         return True
     if imported == "imported":
@@ -1294,11 +1346,11 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
             latest = _current_bytes(cfg, item_id)
         except ServiceError:
             latest = 0
-        _complete_swap(job, latest)
+        _complete_swap(job, latest, item_id=item_id)
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
-        _refresh_plex_after_swap(cfg, item_id)
+        _refresh_plex_after_swap(cfg, item_id, store=store)
         return True
     if imported != "needs_replace":
         job["state"] = "downloading"
@@ -1309,11 +1361,11 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
     # A manual import overrides that check. Keep the old file until confirmed.
     latest = _current_bytes(cfg, item_id)
     if latest and current and latest < current:
-        _complete_swap(job, latest)
+        _complete_swap(job, latest, item_id=item_id)
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
-        _refresh_plex_after_swap(cfg, item_id)
+        _refresh_plex_after_swap(cfg, item_id, store=store)
         return True
     from . import safe_import
     try:
@@ -1324,16 +1376,20 @@ def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
             store.save_replace_job(item_id, job)
             return False
         job["state"] = "failed"
+        job["finished_at"] = int(time.time())
         job["message"] = "The replacement is downloaded, but the swap did not finish. %s" % exc
+        _record_service(job, _media_service_name(item_id), "failed", "Swap import failed: %s" % exc)
+        _record_service(job, "plex", "unchanged", "Library file untouched")
+        _record_service(job, "headroom", "updated", "Recorded failure; original file kept")
         store.save_replace_job(item_id, job)
         return True
     if imported == "imported":
         latest = _current_bytes(cfg, item_id)
-        _complete_swap(job, latest)
+        _complete_swap(job, latest, item_id=item_id)
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
-        _refresh_plex_after_swap(cfg, item_id)
+        _refresh_plex_after_swap(cfg, item_id, store=store)
         return True
     if imported == "failed":
         return True
@@ -1406,7 +1462,11 @@ def _advance_episode_swap(cfg: Config, store, item_id: str, job: Dict,
         stalls.give_up(cfg, store, item_id, job)
         return True
     if failed:
-        job.update(state="failed", message="The download failed. The current file was left in place.")
+        job.update(state="failed", finished_at=int(time.time()),
+                   message="The download failed. The current file was left in place.")
+        _record_service(job, _media_service_name(item_id), "failed", "Episode download failed in queue")
+        _record_service(job, "plex", "unchanged", "Library file untouched")
+        _record_service(job, "headroom", "updated", "Recorded failure; original file kept")
         store.save_replace_job(item_id, job)
         return True
     if done or (current and now_bytes and now_bytes < current):
@@ -1414,11 +1474,11 @@ def _advance_episode_swap(cfg: Config, store, item_id: str, job: Dict,
             latest = _current_bytes(cfg, item_id)
         except ServiceError:
             latest = now_bytes
-        _complete_swap(job, latest)
+        _complete_swap(job, latest, item_id=item_id)
         store.save_replace_job(item_id, job)
         library.invalidate()
         library.mark_dirty(store, "library")
-        _refresh_plex_after_swap(cfg, item_id)
+        _refresh_plex_after_swap(cfg, item_id, store=store)
         return True
     job.update(state="downloading", message="Waiting for the smaller download. The current file is still here.")
     store.save_replace_job(item_id, job)
@@ -1939,8 +1999,24 @@ def _notify(cfg: Config, store, body: str, item_id: str = "", title: str = "Swap
         pass
 
 
+def _update_plex_service(store, item_id: str, status: str, detail: str) -> None:
+    if store is None:
+        return
+    try:
+        with _START_LOCK:
+            jobs = store.replace_jobs() or {}
+            job = dict(jobs.get(item_id) or {})
+            if not job:
+                return
+            _record_service(job, "plex", status, detail)
+            store.save_replace_job(item_id, job)
+    except Exception:
+        log.warning("Could not persist Plex service status for %s", item_id)
+
+
 def _refresh_plex_after_swap(cfg: Config, item_id: str, folder: str = "",
-                             verify_paths: Optional[List[str]] = None) -> None:
+                             verify_paths: Optional[List[str]] = None,
+                             store=None) -> None:
     if library.source_of(cfg) != "live":
         return
     media_type = "movie" if str(item_id).startswith("movie-") else ("show" if str(item_id).startswith("season-") else "")
@@ -1949,11 +2025,23 @@ def _refresh_plex_after_swap(cfg: Config, item_id: str, folder: str = "",
         try:
             from . import fixes, plex
             server_url, token = fixes.plex_access(cfg)
-            if server_url and token:
-                plex.safe_refresh_and_empty_trash(
-                    server_url, token, media_type=media_type, folder=folder, verify_paths=verify_paths)
+            if not server_url or not token:
+                _update_plex_service(store, item_id, "skipped", "Plex not configured")
+                return
+            res = plex.safe_refresh_and_empty_trash(
+                server_url, token, media_type=media_type, folder=folder, verify_paths=verify_paths)
+            if isinstance(res, dict):
+                if res.get("emptied") or (res.get("refreshed") and not res.get("skipped")):
+                    _update_plex_service(store, item_id, "updated", "Library refreshed and stale entries emptied")
+                else:
+                    _update_plex_service(store, item_id, "skipped", str(res.get("reason") or "Plex refresh skipped"))
+            elif res:
+                _update_plex_service(store, item_id, "updated", "Library refreshed and stale entries emptied")
+            else:
+                _update_plex_service(store, item_id, "skipped", "Refresh skipped while mount or file check was pending")
         except Exception as exc:
             log.warning("Plex refresh/emptyTrash failed after swap %s: %s", item_id, exc)
+            _update_plex_service(store, item_id, "failed", "Plex refresh failed: %s" % exc)
 
     threading.Thread(target=_run, name="plex-cleanup-after-swap", daemon=True).start()
 
@@ -1988,18 +2076,32 @@ def _start_background(cfg: Config, store, ids: List[str], swap: bool = False,
             continue
         if (jobs.get(item_id) or {}).get("state") in _BG_ACTIVE + ("downloading", "grabbing"):
             continue
+        orig_bytes = 0
+        orig_quality = ""
+        orig_codec = ""
+        orig_path = ""
         try:
             entry = _entry(item_id)
             title = _display_title(entry)
+            orig_bytes = int(entry.get("bytes") or 0)
+            orig_quality = str(entry.get("quality") or "")
+            orig_codec = str(entry.get("codec") or "")
+            orig_path = str(entry.get("path") or "")
         except ReplaceError:
             title = item_id
         now = int(time.time())
-        queued_job = {
+        previous = dict(jobs.get(item_id) or {})
+        queued_job: Dict[str, Any] = {
             "background": True, "state": "queued", "title": title, "at": now,
-            "updated": time.time(), "swap": bool(swap), "efficient": bool(efficient),
+            "started_at": now, "updated": time.time(), "swap": bool(swap),
+            "efficient": bool(efficient),
+            "swap_mode": "older" if (efficient and not swap) else "oversized",
+            "current_bytes": orig_bytes or int(previous.get("current_bytes") or 0),
+            "original_quality": orig_quality or str(previous.get("original_quality") or ""),
+            "original_codec": orig_codec or str(previous.get("original_codec") or ""),
+            "original_path": orig_path or str(previous.get("original_path") or ""),
             "notified": False, "message": "Queued",
         }
-        previous = dict(jobs.get(item_id) or {})
         if previous.get("retry_previous"):
             previous = dict(previous["retry_previous"])
         if (library.source_of(cfg) == "live" and previous.get("state") == "failed"
@@ -2079,7 +2181,16 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
     efficient = bool(job.get("efficient"))
 
     def fail(message: str) -> None:
-        _save_bg(store, item_id, state="failed", message=message, notified=False)
+        fail_ts = int(time.time())
+        cur_job = dict((store.replace_jobs() or {}).get(item_id) or {})
+        svcs = dict(cur_job.get("services") or {}) if isinstance(cur_job.get("services"), dict) else {}
+        media_svc = _media_service_name(item_id)
+        if media_svc not in svcs or svcs[media_svc].get("status") not in ("failed", "updated"):
+            svcs[media_svc] = {"status": "failed", "detail": message[:240], "ts": fail_ts}
+        svcs["plex"] = {"status": "unchanged", "detail": "Library file untouched", "ts": fail_ts}
+        svcs["headroom"] = {"status": "updated", "detail": "Original file kept in place", "ts": fail_ts}
+        _save_bg(store, item_id, state="failed", message=message, notified=False,
+                 finished_at=fail_ts, services=svcs)
         _finish_notice(cfg, store, item_id)
 
     if time.time() - float(job.get("at") or time.time()) > BACKGROUND_QUEUE_SECONDS:
@@ -2105,14 +2216,14 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
                            message="Waiting for the smaller download. The current file is still here.")
             resumed.pop("import_retries", None)
             if completed:
-                _complete_swap(resumed, now_bytes)
+                _complete_swap(resumed, now_bytes, item_id=item_id)
                 library.invalidate()
                 library.mark_dirty(store, "library")
             store.save_replace_job(item_id, resumed)
             if not completed:
                 _correct_missing_movie_message(cfg, store, item_id)
             if completed:
-                _refresh_plex_after_swap(cfg, item_id)
+                _refresh_plex_after_swap(cfg, item_id, store=store)
                 _finish_notice(cfg, store, item_id)
             return
         _save_bg(store, item_id, retry_previous=None)
@@ -2129,38 +2240,80 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
         return
     finally:
         _SEARCH_DEADLINE.reset(token)
-    releases = found.get("releases") or []
+    all_releases = list(found.get("releases") or [])
     current_bytes = int(found.get("current_bytes") or 0)
     runtime_min = int(found.get("runtime_min") or 0)
     # Never grab a candidate that isn't smaller than the current file.
-    releases = [r for r in releases if int(r.get("saved_bytes") or 0) > 0
-                and int(r.get("bytes") or 0) > 0
-                and (not current_bytes or int(r.get("bytes") or 0) < current_bytes)]
+    smaller_releases = [r for r in all_releases if int(r.get("saved_bytes") or 0) > 0
+                        and int(r.get("bytes") or 0) > 0
+                        and (not current_bytes or int(r.get("bytes") or 0) < current_bytes)]
+    releases = list(smaller_releases)
     quality_reason = ""
+    rejected_reasons: List[str] = []
     if releases and library.source_of(cfg) == "live":
         healthy = []
-        reasons = []
         for r in releases:
             prob = _auto_swap_problem(r, runtime_min=runtime_min, efficient=efficient, swap=swap)
             if prob:
-                reasons.append(prob)
+                if prob not in rejected_reasons:
+                    rejected_reasons.append(prob)
             else:
                 healthy.append(r)
-        if not healthy and reasons:
-            quality_reason = reasons[0]
+        if not healthy and rejected_reasons:
+            quality_reason = rejected_reasons[0]
         releases = healthy
     if found.get("plex_only") or not releases:
         reason = quality_reason or found.get("message") or "No smaller release found"
-        _save_bg(store, item_id, state="no_release", message=reason, notified=True,
-                 can_add=bool(found.get("plex_only") and found.get("can_add")))
+        done_ts = int(time.time())
+        best_rej = smaller_releases[0] if smaller_releases else (all_releases[0] if all_releases else None)
+        search_summary: Dict[str, Any] = {
+            "candidates_total": len(all_releases),
+            "smaller_count": len(smaller_releases),
+            "rejected_reasons": rejected_reasons[:3],
+        }
+        if isinstance(best_rej, dict):
+            search_summary["best_rejected_title"] = str(best_rej.get("title") or "")
+            search_summary["best_rejected_bytes"] = int(best_rej.get("bytes") or 0)
+        media_svc = _media_service_name(item_id)
+        svcs: Dict[str, Dict[str, Any]] = {
+            media_svc: {
+                "status": "checked",
+                "detail": "Not in Radarr yet" if found.get("plex_only") else "Searched indexers — no suitable release grabbed",
+                "ts": done_ts,
+            },
+            "plex": {"status": "unchanged", "detail": "Library file untouched", "ts": done_ts},
+            "headroom": {"status": "updated", "detail": "Marked as checked; original file kept", "ts": done_ts},
+        }
+        if getattr(cfg, "tr_enabled", False):
+            svcs["transmission"] = {"status": "unchanged", "detail": "No download started", "ts": done_ts}
+        save_fields: Dict[str, Any] = {
+            "state": "no_release",
+            "message": reason,
+            "notified": True,
+            "finished_at": done_ts,
+            "can_add": bool(found.get("plex_only") and found.get("can_add")),
+            "search_summary": search_summary,
+            "services": svcs,
+        }
+        if current_bytes:
+            save_fields["current_bytes"] = current_bytes
+        _save_bg(store, item_id, **save_fields)
         _notify(cfg, store, "%s · %s. The current file was kept." % (title, reason.rstrip(".")), item_id,
                 title="Swap skipped")
         return
     best = releases[0]
+    best_title = str(best.get("title") or "")
     _save_bg(store, item_id, state="swapping", message="Swapping…",
              release_bytes=int(best.get("bytes") or 0),
              saved_bytes=int(best.get("saved_bytes") or 0),
-             release_title=best.get("title") or "")
+             release_title=best_title,
+             release_quality=str(best.get("quality") or ""),
+             release_codec=str(best.get("codec") or ""),
+             release_resolution=str(best.get("resolution") or ""),
+             release_indexer=str(best.get("indexer") or ""),
+             release_group=str(_release_group(best_title) or ""),
+             release_seeders=int(best.get("seeders") or 0),
+             release_cf_score=int(best.get("custom_format_score") or 0))
     if library.source_of(cfg) != "live" and FIXTURE_SEARCH_SECONDS:
         time.sleep(min(1.0, FIXTURE_SEARCH_SECONDS))
     try:
@@ -2281,10 +2434,16 @@ def _recover_failed_jobs(cfg: Config, store) -> None:
         updated = None
         if completed:
             updated = dict(job)
+            done_ts = int(time.time())
             updated.update(state="grabbed", new_bytes=now_bytes, dismissed=False,
-                           recovered=True, notified=False,
+                           recovered=True, notified=False, finished_at=done_ts,
                            saved_bytes=int(job["current_bytes"]) - now_bytes,
                            message="Swapped · saved %s" % _size_text(int(job["current_bytes"]) - now_bytes))
+            _record_service(updated, _media_service_name(item_id), "updated",
+                            "Imported replacement and removed old file", done_ts)
+            if "plex" not in (updated.get("services") or {}):
+                _record_service(updated, "plex", "pending", "Refreshing Plex and emptying trash", done_ts)
+            _record_service(updated, "headroom", "updated", "Library cache updated", done_ts)
         elif legacy and any(not _queue_failed(row) for row in queued):
             updated = dict(job)
             updated.update(state="downloading", notified=False, dismissed=False, recovered=True,
@@ -2299,7 +2458,7 @@ def _recover_failed_jobs(cfg: Config, store) -> None:
         if completed:
             library.invalidate()
             library.mark_dirty(store, "library")
-            _refresh_plex_after_swap(cfg, item_id)
+            _refresh_plex_after_swap(cfg, item_id, store=store)
     if len(_FAILED_CHECKED) > 1000:
         for key, stamp in list(_FAILED_CHECKED.items()):
             if now - stamp >= 60:
@@ -2357,11 +2516,19 @@ def completed_job(job: Dict) -> Dict:
     return out
 
 
-def _complete_swap(job: Dict, new: int) -> None:
-    job.update(state="grabbed", message="Swapped")
+def _complete_swap(job: Dict, new: int, item_id: str = "") -> None:
+    done_ts = int(time.time())
+    job.update(state="grabbed", message="Swapped", finished_at=done_ts)
     if new:
         job["new_bytes"] = int(new)
     job.update(completed_job(dict(job, message="Swapped")))
+    is_tv = str(item_id).startswith(("season-", "show-")) or bool(job.get("episode_ids") or job.get("season_imports"))
+    _record_service(job, "sonarr" if is_tv else "radarr", "updated",
+                    "Imported replacement and removed old file", done_ts)
+    existing_svcs = job.get("services") if isinstance(job.get("services"), dict) else {}
+    if "plex" not in existing_svcs:
+        _record_service(job, "plex", "pending", "Refreshing Plex and emptying trash", done_ts)
+    _record_service(job, "headroom", "updated", "Library cache updated", done_ts)
 
 
 def stale_completed(item: Dict, jobs: Dict[str, Dict]) -> bool:

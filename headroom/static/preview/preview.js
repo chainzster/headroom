@@ -3018,6 +3018,9 @@
       swapLastJobs = data.jobs || {};
       paintSwapJobs(swapLastJobs);
       pollSwapJobs();
+      if ($("[data-activity-detail-root]") && n > 0) {
+        setTimeout(function () { window.location.reload(); }, 450);
+      }
     }).catch(function (err) {
       if (opts.button) opts.button.disabled = false;
       ids.forEach(function (id) {
@@ -3182,14 +3185,19 @@
       var swapSaved = Number(sum.swap_saved_bytes || 0);
       var delSaved = Number(sum.deleted_bytes || 0);
       var recCount = Number(sum.reclaimed_count || 0);
+      var histCount = sum.history_count !== undefined ? Number(sum.history_count || 0) : recCount;
       var fixedCount = Number(sum.fixed_count || 0);
       setText("[data-stat-saved]", fmtSize(saved));
       setText("[data-stat-saved-sub]", saved > 0 ? (fmtSize(swapSaved) + " swapped · " + fmtSize(delSaved) + " deleted") : "From swaps and deletions");
       setText("[data-stat-reclaimed]", String(recCount));
       setText("[data-stat-reclaimed-sub]", Number(sum.swapped_count || 0) + " swapped · " + Number(sum.deleted_count || 0) + " removed");
       setText("[data-stat-fixed]", String(fixedCount));
-      setText("[data-reclaimed-meta]", recCount ? (recCount + " items · " + fmtSize(saved)) : "None yet");
+      setText("[data-reclaimed-meta]", histCount ? (histCount + " entries · " + fmtSize(saved) + " saved") : "None yet");
       setText("[data-fixed-meta]", fixedCount ? (fixedCount + " fixed") : "None yet");
+      setText('[data-filter-count="all"]', String(histCount));
+      setText('[data-filter-count="swapped"]', String(Number(sum.swapped_count || 0)));
+      setText('[data-filter-count="deleted"]', String(Number(sum.deleted_count || 0)));
+      setText('[data-filter-count="not_swapped"]', String(Number(sum.not_swapped_count || 0)));
     }
   }
 
@@ -3231,9 +3239,105 @@
     pollActivity();
   }
 
+  function initActivityLogFilter() {
+    var seg = $("[data-activity-filter]");
+    var list = $("[data-activity-reclaimed-list]");
+    var emptyMsg = $("[data-activity-filter-empty]");
+    if (!seg || !list) return;
+    function applyFilter(filterKey) {
+      $$(".act-seg-btn", seg).forEach(function (btn) {
+        var on = btn.getAttribute("data-filter") === filterKey;
+        btn.classList.toggle("is-active", on);
+        btn.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      var shown = 0;
+      $$("li[data-log-bucket]", list).forEach(function (row) {
+        var match = filterKey === "all" || row.getAttribute("data-log-bucket") === filterKey;
+        row.hidden = !match;
+        if (match) shown += 1;
+      });
+      if (emptyMsg) emptyMsg.hidden = shown > 0;
+    }
+    seg.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-filter]");
+      if (!btn) return;
+      applyFilter(btn.getAttribute("data-filter") || "all");
+    });
+  }
+
+  function initActivityDetail() {
+    var root = $("[data-activity-detail-root]");
+    if (!root) return;
+    var addBtn = $("[data-detail-add-radarr]", root);
+    if (addBtn) {
+      addBtn.addEventListener("click", function () {
+        if (!canDelete()) {
+          showToast(document.body.getAttribute("data-delete-tip") || "Deletion is off until an admin password is set.");
+          return;
+        }
+        var config = $("[data-replace-config]");
+        var addUrl = config ? config.getAttribute("data-add") : ((document.body.getAttribute("data-sw-scope") || "/").replace(/\/$/, "") + "/api/replace/add");
+        var id = addBtn.getAttribute("data-id") || "";
+        setButtonBusy(addBtn, true, "Adding…");
+        postJson(addUrl, { id: id }).then(function (result) {
+          if (result && result.error) {
+            setButtonBusy(addBtn, false);
+            showToast(result.error);
+            return;
+          }
+          showToast((result && result.message) || "Added to Radarr.");
+          setTimeout(function () { window.location.reload(); }, 500);
+        }).catch(function (err) {
+          setButtonBusy(addBtn, false);
+          showToast((err && err.message) || "Could not add to Radarr.");
+        });
+      });
+    }
+    if (root.getAttribute("data-activity-detail-live") !== "1") return;
+    var apiUrl = root.getAttribute("data-detail-api") || "";
+    if (!apiUrl) return;
+    var timer = null;
+    function pollDetail() {
+      clearTimeout(timer);
+      if (swapPollStopped || document.hidden) return;
+      fetch(apiUrl, { credentials: "same-origin", cache: "no-store" })
+        .then(function (resp) {
+          if (resp.status === 401 || resp.status === 403 || resp.status === 404) return null;
+          if (!resp.ok) throw new Error("unavailable");
+          return resp.json().catch(function () { return null; });
+        })
+        .then(function (data) {
+          if (!data) return;
+          if (data.outcome !== "in_progress") {
+            window.location.reload();
+            return;
+          }
+          var bar = $(".act-live-progress [role='progressbar']", root);
+          var pctText = $(".act-live-progress-head strong", root);
+          if (typeof data.progress_pct === "number") {
+            if (bar) {
+              bar.setAttribute("aria-valuenow", String(data.progress_pct));
+              var fill = $(".activity-progress-bar", bar);
+              if (fill) fill.style.width = Math.max(0, Math.min(100, data.progress_pct)) + "%";
+            }
+            if (pctText) pctText.textContent = data.progress_pct + "%";
+          }
+          var headline = $(".act-hero-headline", root);
+          if (headline && data.headline) headline.textContent = data.headline;
+          if (!swapPollStopped && !document.hidden) timer = setTimeout(pollDetail, 4000);
+        })
+        .catch(function () {
+          if (!swapPollStopped && !document.hidden) timer = setTimeout(pollDetail, 8000);
+        });
+    }
+    timer = setTimeout(pollDetail, 4000);
+  }
+
   initShell();
   pollSwapJobs();
   initActivityPolling();
+  initActivityLogFilter();
+  initActivityDetail();
   initTheme();
   initRefresh();
   initReplace();
