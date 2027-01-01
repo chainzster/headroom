@@ -265,8 +265,9 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
     for item in planned["items"]:
         handler = item.get("handler")
         try:
+            removed_any = True
             if handler == "plex" or (not handler and item["kind"] == "movie" and str(item["id"]).startswith(("plex-", "disk-", "copy-", "tvcopy-"))):
-                _delete_plex_movie(cfg, store, item)
+                removed_any = _delete_plex_movie(cfg, store, item)
             elif handler == "radarr" or (not handler and item["kind"] == "movie"):
                 movie_id = int(item["id"].split("-", 1)[1])
                 radarr.delete_movie(movie_id)
@@ -277,20 +278,21 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
                 series_id = int(item["id"].split("-", 1)[1])
                 _delete_seasons(sonarr, {}, series_id, item["seasons"])
             done.append(item["id"])
-            freed += int(item["bytes"])
-            if store is not None:
-                try:
-                    store.add_reclaim_log({
-                        "id": item["id"],
-                        "title": item["title"],
-                        "kind": item.get("kind") or "movie",
-                        "bytes": int(item.get("bytes") or 0),
-                        "action": item.get("handler") or item.get("kind") or "delete",
-                        "seasons": len(item.get("seasons") or []),
-                        "ts": int(time.time()),
-                    })
-                except Exception:
-                    log.warning("Could not record reclaim log for %s", item.get("id"))
+            if removed_any:
+                freed += int(item["bytes"])
+                if store is not None:
+                    try:
+                        store.add_reclaim_log({
+                            "id": item["id"],
+                            "title": item["title"],
+                            "kind": item.get("kind") or "movie",
+                            "bytes": int(item.get("bytes") or 0),
+                            "action": item.get("handler") or item.get("kind") or "delete",
+                            "seasons": len(item.get("seasons") or []),
+                            "ts": int(time.time()),
+                        })
+                    except Exception:
+                        log.warning("Could not record reclaim log for %s", item.get("id"))
             results.append({"id": item["id"], "title": item["title"], "ok": True})
         except (ServiceError, RemovalError, OSError) as exc:
             failed_ids.add(item["id"])
@@ -315,6 +317,18 @@ def execute(cfg: Config, selection: List[Dict], store=None) -> Dict:
             transmission.remove_torrents(client, torrents_to_remove, delete_data=True)
         except (transmission.TransmissionError, RemovalError) as exc:
             results.append({"id": "", "title": "Transmission", "ok": False, "error": str(exc)})
+    if done:
+        done_set = set(done)
+        prune_whole = []
+        prune_seasons = []
+        for item in planned["items"]:
+            if item["id"] not in done_set:
+                continue
+            if item.get("handler") == "sonarr_seasons" or (item.get("kind") == "show" and not item.get("whole")):
+                prune_seasons.extend(str(s.get("id") or "") for s in (item.get("seasons") or []) if s.get("id"))
+            else:
+                prune_whole.append(item["id"])
+        library.prune_deleted(store, prune_whole, season_ids=prune_seasons)
     library.invalidate()
     if store is not None:
         threading.Thread(target=_sync_after_delete, args=(cfg, store),
@@ -341,17 +355,33 @@ def _plex_files(entry: Dict, store=None, tv: bool = False) -> List[str]:
     return files
 
 
+def _space_roots(store) -> Dict[str, List[str]]:
+    try:
+        view_roots = (model.page_data().get("space_roots") or {})
+        if isinstance(view_roots, dict) and view_roots:
+            return view_roots
+    except Exception:
+        pass
+    if store is not None:
+        meta = store.library_meta() if hasattr(store, "library_meta") else None
+        view_roots = (((meta or {}).get("view") or {}).get("space_roots") or {})
+        if isinstance(view_roots, dict) and view_roots:
+            return view_roots
+        state = store.library_state() if hasattr(store, "library_state") else None
+        space_view = ((state or {}).get("payloads") or {}).get("space.json") or {}
+        roots = space_view.get("roots") or {}
+        if isinstance(roots, dict):
+            return roots
+    return {}
+
+
 def _movie_roots(store) -> List[str]:
-    state = store.library_state() if store is not None else None
-    space_view = ((state or {}).get("payloads") or {}).get("space.json") or {}
-    roots = ((space_view.get("roots") or {}).get("movies") or [])
+    roots = (_space_roots(store).get("movies") or [])
     return [str(root) for root in roots if root]
 
 
 def _tv_roots(store) -> List[str]:
-    state = store.library_state() if store is not None else None
-    space_view = ((state or {}).get("payloads") or {}).get("space.json") or {}
-    roots = ((space_view.get("roots") or {}).get("tv") or [])
+    roots = (_space_roots(store).get("tv") or [])
     return [str(root) for root in roots if root]
 
 
@@ -371,13 +401,30 @@ def _safe_unlink(path: str, roots: List[str], label: str = "movie") -> Optional[
     return os.path.dirname(real)
 
 
-def _delete_plex_movie(cfg: Config, store, item: Dict) -> None:
+def _refresh_plex_async(cfg: Config, section: str) -> None:
+    def _run() -> None:
+        try:
+            from . import fixes
+            server_url, token = fixes.plex_access(cfg)
+            if server_url and token:
+                plex.refresh_section(server_url, token, section)
+        except Exception as exc:
+            log.warning("Plex refresh failed after delete: %s", exc)
+
+    threading.Thread(target=_run, name="plex-refresh-after-delete", daemon=True).start()
+
+
+def _delete_plex_movie(cfg: Config, store, item: Dict) -> bool:
     roots = _movie_roots(store)
     if str(item.get("id") or "").startswith(("tvcopy-", "plex-show-", "disk-show-")) or item.get("media") == "tv":
         roots = roots + _tv_roots(store)
     roots_real = {os.path.realpath(root) for root in roots if root}
+    removed_any = False
     for path in item.get("files") or []:
+        existed = os.path.lexists(path)
         folder = _safe_unlink(path, roots, "movie")
+        if existed:
+            removed_any = True
         # Never remove a library root, even when the last loose file in it is gone.
         if (folder and folder not in roots_real and space.paths_under([folder], roots)
                 and os.path.isdir(folder)):
@@ -387,14 +434,9 @@ def _delete_plex_movie(cfg: Config, store, item: Dict) -> None:
             except OSError:
                 pass
     section = str(item.get("section_id") or "")
-    if section:
-        try:
-            from . import fixes
-            server_url, token = fixes.plex_access(cfg)
-            if server_url and token:
-                plex.refresh_section(server_url, token, section)
-        except ServiceError as exc:
-            log.warning("Plex refresh failed after delete: %s", exc)
+    if section and removed_any:
+        _refresh_plex_async(cfg, section)
+    return removed_any
 
 
 def _delete_seasons(sonarr: Sonarr, index: Dict, series_id: int, seasons: List[Dict]) -> None:
@@ -542,12 +584,18 @@ _FIXTURE_RECLAIM_LOG: List[Dict] = []
 
 def _partial_index(cfg: Config, store=None) -> Dict[str, Dict]:
     if library.source_of(cfg) == "live" and store is not None:
-        payloads = (store.library_state() or {}).get("payloads") or {}
-        stored = payloads.get("look.json") or {}
-        items = list(stored.get("incomplete") or [])
+        items = []
+        try:
+            items = list(((model.page_data().get("look") or {}).get("incomplete") or {}).get("items") or [])
+        except Exception:
+            items = []
         if not items:
             view = (store.library_meta() or {}).get("view") or {}
             items = list(((view.get("look") or {}).get("incomplete") or {}).get("items") or [])
+        if not items:
+            payloads = (store.library_state() or {}).get("payloads") or {}
+            stored = payloads.get("look.json") or {}
+            items = list(stored.get("incomplete") or [])
     else:
         model_look = model.build_look()
         items = list((model_look.get("incomplete") or {}).get("items") or [])
@@ -615,6 +663,7 @@ def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
     else:
         active = []
     deleted = []
+    freed = 0
     for item in planned["items"]:
         raw_path = item["path"]
         name = os.path.basename(raw_path).lower()
@@ -625,26 +674,31 @@ def delete_partials(cfg: Config, raw_ids: Any, store=None) -> Dict:
         real = os.path.realpath(raw_path)
         if library._path_claimed(raw_path, active) or library._path_claimed(real, active):
             raise RemovalError("%s is still downloading" % item["name"], 409)
+        existed = os.path.lexists(raw_path)
         _safe_unlink(raw_path, roots, "download")
         deleted.append(item["id"])
-        if store is not None:
-            try:
-                store.add_reclaim_log({
-                    "id": item["id"],
-                    "title": item.get("name") or item["id"],
-                    "kind": "incomplete",
-                    "bytes": int(item.get("bytes") or 0),
-                    "action": "delete_partial",
-                    "seasons": 0,
-                    "ts": int(time.time()),
-                })
-            except Exception:
-                log.warning("Could not record reclaim log for %s", item.get("id"))
+        if existed:
+            freed += int(item.get("bytes") or 0)
+            if store is not None:
+                try:
+                    store.add_reclaim_log({
+                        "id": item["id"],
+                        "title": item.get("name") or item["id"],
+                        "kind": "incomplete",
+                        "bytes": int(item.get("bytes") or 0),
+                        "action": "delete_partial",
+                        "seasons": 0,
+                        "ts": int(time.time()),
+                    })
+                except Exception:
+                    log.warning("Could not record reclaim log for %s", item.get("id"))
+    if deleted:
+        library.prune_deleted(store, deleted)
     library.invalidate()
     if store is not None:
         threading.Thread(target=_sync_after_delete, args=(cfg, store),
                          name="library-after-delete", daemon=True).start()
-    return {"ok": True, "bytes": planned["bytes"], "count": len(deleted), "fixture": False}
+    return {"ok": True, "bytes": freed, "count": len(deleted), "fixture": False}
 
 
 def _partial_roots(cfg: Config, store=None) -> List[str]:
@@ -656,8 +710,7 @@ def _partial_roots(cfg: Config, store=None) -> List[str]:
             if os.path.isdir(expanded) and expanded not in roots:
                 roots.append(expanded)
     if store is not None:
-        state = store.library_state() or {}
-        space_roots = ((state.get("payloads") or {}).get("space.json") or {}).get("roots") or {}
+        space_roots = _space_roots(store)
         for kind in ("movies", "tv"):
             for extra in space_roots.get(kind) or ():
                 if extra:

@@ -82,6 +82,26 @@
   function setText(sel, text) { $$(sel).forEach(function (e) { e.textContent = text; }); }
   function csrf() { return document.body.getAttribute("data-csrf") || ""; }
   function canDelete() { return document.body.getAttribute("data-can-delete") === "1"; }
+  function setButtonBusy(btn, on, busyLabel) {
+    if (!btn) return;
+    if (on) {
+      if (!btn.hasAttribute("data-idle-label")) {
+        btn.setAttribute("data-idle-label", btn.textContent);
+      }
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
+      btn.textContent = "";
+      btn.appendChild(el("span", "spinner"));
+      btn.appendChild(document.createTextNode(busyLabel || "Working…"));
+    } else {
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      if (btn.hasAttribute("data-idle-label")) {
+        btn.textContent = btn.getAttribute("data-idle-label");
+        btn.removeAttribute("data-idle-label");
+      }
+    }
+  }
   function postJson(url, body) {
     return fetch(url, {
       method: "POST",
@@ -90,7 +110,10 @@
     }).then(function (resp) {
       return resp.json().catch(function () { return {}; }).then(function (data) {
         if (!resp.ok) {
-          var err = new Error(data.error || "Request failed");
+          var fallback = resp.status === 504
+            ? "The server took too long to respond. Refresh to check if the deletion finished."
+            : "Request failed (HTTP " + resp.status + ")";
+          var err = new Error(data.error || fallback);
           err.status = resp.status;
           throw err;
         }
@@ -1796,8 +1819,20 @@
     var sheet = $("[data-duplicate-sheet]");
     if (!button || !dock || !sheet) return;
     var status = $("[data-duplicate-status]");
+    var errorBox = $("[data-duplicate-error]", sheet);
+    var errorText = $("[data-duplicate-error-text]", sheet);
+    var closeBtns = $$("[data-duplicate-close]", sheet);
     var pending = [];
+    var busy = false;
 
+    function setDupError(msg) {
+      if (errorText) errorText.textContent = msg || "";
+      if (errorBox) errorBox.hidden = !msg;
+    }
+    function setDupBusy(on) {
+      busy = on;
+      closeBtns.forEach(function (btn) { btn.disabled = on; });
+    }
     function picked() { return $$("[data-duplicate]:checked"); }
     function paint() {
       var rows = picked();
@@ -1823,9 +1858,11 @@
       if (all) all.checked = false;
       paint();
     });
-    $$("[data-duplicate-close]").forEach(function (btn) {
-      btn.addEventListener("click", function () { sheet.close(); });
+    closeBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () { if (!busy) sheet.close(); });
     });
+    sheet.addEventListener("cancel", function (ev) { if (busy) ev.preventDefault(); });
+    sheet.addEventListener("keydown", function (ev) { if (busy && ev.key === "Escape") ev.preventDefault(); });
     button.addEventListener("click", function () {
       var ids = picked().map(function (input) { return input.value; });
       if (!ids.length) {
@@ -1837,10 +1874,14 @@
         return;
       }
       pending = ids.map(function (id) { return { id: id }; });
-      button.disabled = true;
+      if (clear) clear.disabled = true;
+      setButtonBusy(button, true, "Preparing…");
       postJson(button.getAttribute("data-plan"), { items: pending })
         .then(function (plan) {
-          button.disabled = false;
+          setButtonBusy(button, false);
+          if (clear) clear.disabled = false;
+          setDupError("");
+          setDupBusy(false);
           $("[data-duplicate-heading]").textContent = "Permanently delete " + plural(plan.count, "copy", "copies") + "?";
           $("[data-duplicate-sheet-text]").textContent = "This deletes only the selected copy and frees " + fmtSize(plan.bytes) + ". The copy Plex, Sonarr, or Radarr already uses stays.";
           var names = $("[data-duplicate-names]");
@@ -1853,20 +1894,28 @@
               : ("Delete " + (item.title || "this copy") + ". The other copy stays.");
             names.appendChild(li);
           });
-          $("[data-duplicate-confirm]").textContent = "Delete " + plural(plan.count, "copy", "copies");
+          var confirmBtn = $("[data-duplicate-confirm]");
+          confirmBtn.removeAttribute("data-idle-label");
+          confirmBtn.textContent = "Delete " + plural(plan.count, "copy", "copies");
+          confirmBtn.disabled = false;
           sheet.showModal();
         })
         .catch(function (err) {
-          button.disabled = false;
+          setButtonBusy(button, false);
+          if (clear) clear.disabled = false;
           if (status) status.textContent = err.message || "Couldn’t prepare the deletion. Try again.";
         });
     });
     $("[data-duplicate-confirm]").addEventListener("click", function () {
+      if (busy) return;
       var confirmBtn = $("[data-duplicate-confirm]");
-      confirmBtn.disabled = true;
+      setDupError("");
+      setDupBusy(true);
+      setButtonBusy(confirmBtn, true, "Deleting…");
       postJson(button.getAttribute("data-delete"), { items: pending })
         .then(function (result) {
-          confirmBtn.disabled = false;
+          setButtonBusy(confirmBtn, false);
+          setDupBusy(false);
           sheet.close();
           pending.forEach(function (item) {
             var input = document.querySelector('[data-duplicate][value="' + CSS.escape(item.id) + '"]');
@@ -1878,10 +1927,12 @@
             ". Freed " + fmtSize(result.bytes || 0) + ".";
         })
         .catch(function (err) {
-          confirmBtn.disabled = false;
-          var errLine = $("[data-duplicate-sheet-text]");
-          if (errLine) errLine.textContent = err.message || "Couldn’t delete those copies. Try again.";
-          if (status) status.textContent = err.message || "Couldn’t delete those copies. Try again.";
+          setButtonBusy(confirmBtn, false);
+          setDupBusy(false);
+          confirmBtn.textContent = "Try again";
+          var msg = err.message || "Couldn’t delete those copies. Try again.";
+          setDupError(msg);
+          if (status) status.textContent = msg;
         });
     });
   }
@@ -1893,8 +1944,20 @@
     var sheet = $("[data-partial-sheet]");
     if (!button || !dock || !sheet) return;
     var status = $("[data-partial-status]");
+    var errorBox = $("[data-partial-error]", sheet);
+    var errorText = $("[data-partial-error-text]", sheet);
+    var closeBtns = $$("[data-partial-close]", sheet);
     var pendingIds = [];
+    var busy = false;
 
+    function setPartialError(msg) {
+      if (errorText) errorText.textContent = msg || "";
+      if (errorBox) errorBox.hidden = !msg;
+    }
+    function setPartialBusy(on) {
+      busy = on;
+      closeBtns.forEach(function (btn) { btn.disabled = on; });
+    }
     function selectedPartials() {
       return $$("[data-partial]:checked");
     }
@@ -1917,9 +1980,11 @@
       $$("[data-partial]").forEach(function (input) { input.checked = false; });
       paintDock();
     });
-    $$("[data-partial-close]").forEach(function (btn) {
-      btn.addEventListener("click", function () { sheet.close(); });
+    closeBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () { if (!busy) sheet.close(); });
     });
+    sheet.addEventListener("cancel", function (ev) { if (busy) ev.preventDefault(); });
+    sheet.addEventListener("keydown", function (ev) { if (busy && ev.key === "Escape") ev.preventDefault(); });
 
     button.addEventListener("click", function () {
       var ids = selectedPartials().map(function (input) { return input.value; });
@@ -1931,10 +1996,14 @@
         if (status) status.textContent = document.body.getAttribute("data-delete-tip") || "Deletion is off until an admin password is set.";
         return;
       }
-      button.disabled = true;
+      if (clear) clear.disabled = true;
+      setButtonBusy(button, true, "Preparing…");
       postJson(button.getAttribute("data-plan"), { ids: ids })
         .then(function (plan) {
-          button.disabled = false;
+          setButtonBusy(button, false);
+          if (clear) clear.disabled = false;
+          setPartialError("");
+          setPartialBusy(false);
           pendingIds = ids;
           $("[data-partial-heading]").textContent = "Permanently delete " + plural(plan.count, "file") + "?";
           $("[data-partial-sheet-text]").textContent = "This frees " + fmtSize(plan.bytes) + ". This can’t be undone.";
@@ -1946,23 +2015,31 @@
             li.innerHTML = breakableName(item.name);
             names.appendChild(li);
           });
-          $("[data-partial-confirm]").textContent = "Delete " + plural(plan.count, "file");
+          var confirmBtn = $("[data-partial-confirm]");
+          confirmBtn.removeAttribute("data-idle-label");
+          confirmBtn.textContent = "Delete " + plural(plan.count, "file");
+          confirmBtn.disabled = false;
           sheet.showModal();
         })
         .catch(function (err) {
-          button.disabled = false;
+          setButtonBusy(button, false);
+          if (clear) clear.disabled = false;
           if (status) status.textContent = err.message || "Couldn’t prepare the deletion. Try again.";
         });
     });
     $("[data-partial-confirm]").addEventListener("click", function () {
+      if (busy) return;
       var confirmBtn = $("[data-partial-confirm]");
-      confirmBtn.disabled = true;
+      setPartialError("");
+      setPartialBusy(true);
+      setButtonBusy(confirmBtn, true, "Deleting…");
       postJson(button.getAttribute("data-delete"), { ids: pendingIds })
         .then(function (result) {
-          confirmBtn.disabled = false;
+          setButtonBusy(confirmBtn, false);
+          setPartialBusy(false);
           sheet.close();
           pendingIds.forEach(function (id) {
-            var input = document.querySelector('[data-partial][value="' + id + '"]');
+            var input = document.querySelector('[data-partial][value="' + CSS.escape(id) + '"]');
             if (input) input.closest("li").remove();
           });
           paintDock();
@@ -1970,8 +2047,12 @@
             ". Freed " + fmtSize(result.bytes || 0) + ".";
         })
         .catch(function (err) {
-          confirmBtn.disabled = false;
-          if (status) status.textContent = err.message || "Couldn’t delete those files. Try again.";
+          setButtonBusy(confirmBtn, false);
+          setPartialBusy(false);
+          confirmBtn.textContent = "Try again";
+          var msg = err.message || "Couldn’t delete those files. Try again.";
+          setPartialError(msg);
+          if (status) status.textContent = msg;
         });
     });
   }
@@ -1982,13 +2063,30 @@
     var box = $("[data-chart]");
     if (!box) return;
     var points = [];
-    var estimated = [];
-    var estimateNote = "";
+    var currentRange = "7d";
+    var currentGrain = "hourly";
     var SERIES = [["movies", "Movies", 1], ["tv", "TV Shows", 2], ["music", "Music", 3], ["other", "Other", 4], ["downloads", "Downloads", 5], ["junk", "Junk & caches", 6]];
 
     function day(ts, long) {
       var d = new Date(ts * 1000);
       return d.toLocaleDateString([], long ? { day: "numeric", month: "short", year: "numeric" } : { day: "numeric", month: "short" });
+    }
+    function fmtAxisTime(ts, span) {
+      var d = new Date(ts * 1000);
+      if (span <= 36 * 3600) {
+        return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      }
+      if (span > 200 * 86400) {
+        return d.toLocaleDateString([], { month: "short", year: "numeric" });
+      }
+      return day(ts);
+    }
+    function fmtPointStamp(ts) {
+      var d = new Date(ts * 1000);
+      if (currentGrain === "hourly" || currentRange === "24h") {
+        return d.toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+      }
+      return day(ts, true);
     }
     function used(p) {
       var total = 0;
@@ -2001,12 +2099,13 @@
       var W = box.clientWidth || 600, H = box.clientHeight || 220;
       var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "img" }, box);
       if (points.length < 2) {
-        svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle" }, svg).textContent = "No readings yet";
+        svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle" }, svg).textContent =
+          points.length === 1 ? "Not enough history yet" : "No readings yet";
         return;
       }
       var first = points[0], last = points[points.length - 1];
-      svg.setAttribute("aria-label", "Used space went from " + fmtSize(used(first)) + " on " + day(first[0]) + " to " +
-        fmtSize(used(last)) + " of " + fmtSize(last[last.length - 1]) + " on " + day(last[0]));
+      svg.setAttribute("aria-label", "Used space went from " + fmtSize(used(first)) + " on " + fmtPointStamp(first[0]) + " to " +
+        fmtSize(used(last)) + " of " + fmtSize(last[last.length - 1]) + " on " + fmtPointStamp(last[0]));
 
       var TB = 1024 * GiB;
       var max = Math.max.apply(null, points.map(function (p) { return Math.max(used(p), p[p.length - 1]); }));
@@ -2035,41 +2134,19 @@
         for (var i = rows.length - 1; i >= 0; i--) d += "L" + x(rows[i][0]).toFixed(1) + "," + y(running[i]).toFixed(1);
         return d + "Z";
       }
-      function slice(flag) {
-        var rows = [];
-        points.forEach(function (p, i) {
-          if (!!estimated[i] === flag) rows.push(p);
-        });
-        if (flag && rows.length && points.length > rows.length) {
-          var next = points[rows.length];
-          if (next) rows.push(next);
-        }
-        if (!flag && estimated[0] && rows.length) {
-          var prev = points[points.length - rows.length - 1];
-          if (prev) rows.unshift(prev);
-        }
-        return rows;
-      }
-      var recorded = slice(false);
-      var guessed = slice(true);
       SERIES.forEach(function (s) {
-        if (guessed.length > 1) {
-          svgEl("path", { d: bandPath(guessed, s[2]), "class": "band band-" + s[0] + " is-estimate" }, svg);
-        }
-        if (recorded.length > 1) {
-          svgEl("path", { d: bandPath(recorded, s[2]), "class": "band band-" + s[0] }, svg);
-        } else if (guessed.length < 2 && points.length > 1) {
-          svgEl("path", { d: bandPath(points, s[2]), "class": "band band-" + s[0] }, svg);
-        }
+        svgEl("path", { d: bandPath(points, s[2]), "class": "band band-" + s[0] }, svg);
       });
-      var cap = "";
-      points.forEach(function (p, i) { cap += (i ? "L" : "M") + x(p[0]).toFixed(1) + "," + y(p[p.length - 1]).toFixed(1); });
-      svgEl("path", { d: cap, "class": "capacity-line" }, svg);
+      var capPts = points.filter(function (p) { return p[p.length - 1] > 0; });
+      if (capPts.length > 1) {
+        var cap = "";
+        capPts.forEach(function (p, i) { cap += (i ? "L" : "M") + x(p[0]).toFixed(1) + "," + y(p[p.length - 1]).toFixed(1); });
+        svgEl("path", { d: cap, "class": "capacity-line" }, svg);
+      }
       [0, 0.5, 1].forEach(function (f) {
         var anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
         var ts = t0 + span * f;
-        svgEl("text", { x: m.l + pw * f, y: H - 4, "text-anchor": anchor }, svg).textContent =
-          span > 200 * 86400 ? new Date(ts * 1000).toLocaleDateString([], { month: "short", year: "numeric" }) : day(ts);
+        svgEl("text", { x: m.l + pw * f, y: H - 4, "text-anchor": anchor }, svg).textContent = fmtAxisTime(ts, span);
       });
 
       var cross = svgEl("line", { y1: m.t, y2: m.t + ph, "class": "cross", visibility: "hidden" }, svg);
@@ -2090,16 +2167,13 @@
         cross.setAttribute("x2", x(best[0]));
         cross.setAttribute("visibility", "visible");
         tip.textContent = "";
-        tip.appendChild(el("b", "", day(best[0], true)));
+        tip.appendChild(el("b", "", fmtPointStamp(best[0])));
         SERIES.concat([["", "Used", 0]]).forEach(function (s) {
           var line = el("p");
           line.appendChild(el("span", "", s[1]));
           line.appendChild(el("span", "", fmtSize(s[2] ? best[s[2]] : used(best))));
           tip.appendChild(line);
         });
-        if (estimated[bestIndex] && estimateNote) {
-          tip.appendChild(el("p", "tip-note", estimateNote));
-        }
         tip.hidden = false;
         var left = x(best[0]) + 12;
         if (left + tip.offsetWidth > W) left = x(best[0]) - tip.offsetWidth - 12;
@@ -2122,9 +2196,7 @@
         var idx = Math.round(i * (points.length - 1) / Math.max(n - 1, 1));
         var p = points[idx];
         var tr = el("tr");
-        var stamp = new Date(p[0] * 1000);
-        var label = stamp.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-        tr.appendChild(el("td", "", label + (estimated[idx] ? " (estimate)" : "")));
+        tr.appendChild(el("td", "", fmtPointStamp(p[0])));
         var cols = [1, 2, 3, 4, 5, 6];
         cols.forEach(function (k) { tr.appendChild(el("td", "", fmtSize(p[k]))); });
         body.appendChild(tr);
@@ -2140,15 +2212,23 @@
         })
         .then(function (d) {
           points = d.points || [];
-          estimated = d.estimated || [];
-          estimateNote = d.estimate_note || "";
-          var key = $("[data-estimate-key]");
-          if (key) key.hidden = !estimated.some(Boolean);
+          currentRange = d.range || range;
+          currentGrain = d.grain || ((range === "24h" || range === "7d" || range === "30d") ? "hourly" : "daily");
           var sub = $("[data-usage-sub]");
-          if (sub && points.length > 1) {
-            var delta = used(points[points.length - 1]) - used(points[0]);
-            var rangeName = { "7d": "week", "30d": "month", "90d": "3 months", "1y": "year" }[range] || "range";
-            sub.textContent = (delta >= 0 ? "Up " : "Down ") + fmtSize(Math.abs(delta)) + " this " + rangeName;
+          if (sub) {
+            if (points.length > 1) {
+              var delta = used(points[points.length - 1]) - used(points[0]);
+              var rangeLabel = {
+                "24h": "in the last 24 hours",
+                "7d": "this week",
+                "30d": "this month",
+                "90d": "over 3 months",
+                "1y": "this year"
+              }[range] || "in this range";
+              sub.textContent = (delta >= 0 ? "Up " : "Down ") + fmtSize(Math.abs(delta)) + " " + rangeLabel;
+            } else {
+              sub.textContent = "Not enough history yet";
+            }
           }
           $$(".chart-key li").forEach(function (li, i) {
             if (i > 5 || !points.length) return;

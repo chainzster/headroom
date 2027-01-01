@@ -79,6 +79,55 @@ def publish_view(store, view: Optional[Dict[str, Any]]) -> None:
         _VIEW_CACHE["ready"] = True
 
 
+def prune_deleted(store, deleted_ids, season_ids=None) -> None:
+    """Immediately strip deleted IDs (and/or individual seasons) from the published view while background sync runs."""
+    gone = {str(x) for x in (deleted_ids or ()) if x}
+    gone_seasons = {str(x) for x in (season_ids or ()) if x}
+    if (not gone and not gone_seasons) or store is None:
+        return
+    key = _store_key(store)
+    with _VIEW_LOCK:
+        if _VIEW_CACHE.get("store") != key or not _VIEW_CACHE.get("ready"):
+            return
+        current = _VIEW_CACHE.get("view")
+        if not isinstance(current, dict):
+            return
+        updated = dict(current)
+        if isinstance(current.get("entries"), list):
+            new_entries = []
+            for entry in current["entries"]:
+                eid = str(entry.get("id") or "")
+                if eid in gone:
+                    continue
+                if gone_seasons and isinstance(entry.get("seasons"), list):
+                    kept_seasons = [s for s in entry["seasons"] if str(s.get("id") or "") not in gone_seasons]
+                    if len(kept_seasons) != len(entry["seasons"]):
+                        entry = dict(entry)
+                        entry["seasons"] = kept_seasons
+                new_entries.append(entry)
+            updated["entries"] = new_entries
+        if gone_seasons and isinstance(current.get("oversized"), list):
+            updated["oversized"] = [o for o in current["oversized"] if str(o.get("id") or "") not in gone_seasons]
+        if gone and isinstance(current.get("oversized"), list):
+            base_oversized = updated.get("oversized", current["oversized"])
+            updated["oversized"] = [o for o in base_oversized if str(o.get("id") or "") not in gone]
+        look = current.get("look")
+        if isinstance(look, dict) and gone:
+            new_look = dict(look)
+            for section in ("duplicates", "incomplete"):
+                block = look.get(section)
+                if isinstance(block, dict) and isinstance(block.get("items"), list):
+                    kept_items = [it for it in block["items"] if str(it.get("id") or "") not in gone]
+                    new_block = dict(block)
+                    new_block["items"] = kept_items
+                    new_block["count"] = len(kept_items)
+                    if "bytes" in new_block:
+                        new_block["bytes"] = sum(int(it.get("bytes") or 0) for it in kept_items)
+                    new_look[section] = new_block
+            updated["look"] = new_look
+        _VIEW_CACHE["view"] = updated
+
+
 def _remember_saved_view(store, view: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Keep a loaded saved view unless a rebuild has already published one."""
     key = _store_key(store)
@@ -359,6 +408,7 @@ def _build_view(payloads: Dict[str, Any], now: int, store=None, cfg: Optional[Co
         view["inactive_names"] = sorted(model._inactive_names())
         view["known_users"] = model.known_users()
         view["category_events"] = payloads.get("category_events.json") or []
+        view["space_roots"] = (payloads.get("space.json") or {}).get("roots") or {}
         view["library_fixes"] = payloads.get("library_fixes") or {"count": 0, "bytes": 0, "groups": []}
         store_key = str(getattr(store, "path", id(store))) if store is not None else ""
         acceptable = view_is_acceptable(view, previous)

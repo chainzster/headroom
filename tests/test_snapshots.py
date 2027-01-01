@@ -127,43 +127,53 @@ def test_rollup_keeps_the_last_hourly_value_and_drops_hourly_rows(live_env):
     assert any(row["day"] == old_day for row in store.library_daily_since(0))
 
 
-def test_chart_uses_hourly_then_daily_and_marks_the_estimate(live_env):
+def test_chart_uses_hourly_then_daily_without_estimates(live_env):
     cfg, store, mon, _fake = live_env
     snapshots.capture(cfg, store, NOW - 2 * HOUR)
     snapshots.capture(cfg, store, NOW)
+    day = snapshots.chart_payload(cfg, store, "24h", NOW)
+    assert day["range"] == "24h"
+    assert day["grain"] == "hourly"
+    assert len(day["points"]) == 2
+    assert day["estimated"] == [False, False]
+    assert day["estimate_note"] is None
+
     week = snapshots.chart_payload(cfg, store, "7d", NOW)
     assert week["grain"] == "hourly"
-    assert week["points"]
-    assert any(week["estimated"])
-    assert week["estimate_note"]
-    real = [point for point, flag in zip(week["points"], week["estimated"]) if not flag]
-    assert real[-1][1] == 8 * GiB
-    assert real[-1][2] == 8 * GiB
-    guessed = [point for point, flag in zip(week["points"], week["estimated"]) if flag]
-    assert guessed
-    # Season 2 was added on 15 Jan 2025, so a week before NOW already has both seasons.
-    assert guessed[0][1] == 8 * GiB
-    assert guessed[0][2] == 8 * GiB
-    stored = store.library_hourly_since(0)
-    assert all(row["ts"] >= NOW - 2 * HOUR for row in stored)
+    assert len(week["points"]) == 2
+    assert week["estimated"] == [False, False]
+    assert week["estimate_note"] is None
+    assert week["points"][-1][1] == 8 * GiB
+    assert week["points"][-1][2] == 8 * GiB
+
+    # With < 2 UTC days recorded, daily ranges fall back to real hourly points.
     year = snapshots.chart_payload(cfg, store, "1y", NOW)
     assert year["grain"] == "daily"
-    assert any(year["estimated"])
+    assert len(year["points"]) == 2
+    assert year["estimated"] == [False, False]
+    assert year["estimate_note"] is None
+
     client = _client(cfg, store, mon)
     body = client.get("/headroom/api/library/history?range=7d").get_json()
     assert body["grain"] == "hourly"
     assert body["points"]
+    assert not any(body["estimated"])
+    assert body["estimate_note"] is None
     assert RADARR_KEY not in str(body)
+    day_body = client.get("/headroom/api/library/history?range=24h").get_json()
+    assert day_body["grain"] == "hourly"
+    assert len(day_body["points"]) == 2
     month = client.get("/headroom/api/library/history?range=90d").get_json()
     assert month["grain"] == "daily"
 
 
-def test_estimate_is_not_written_as_a_snapshot(live_env):
+def test_chart_does_not_write_snapshots(live_env):
     cfg, store, _mon, _fake = live_env
     snapshots.capture(cfg, store, NOW)
     before = store.library_hourly_since(0)
     payload = snapshots.chart_payload(cfg, store, "30d", NOW)
-    assert any(payload["estimated"])
+    assert payload["estimated"] == [False] * len(payload["points"])
+    assert payload["estimate_note"] is None
     assert store.library_hourly_since(0) == before
     assert store.library_daily_since(0) == []
     con = sqlite3.connect(str(store.path))
@@ -174,6 +184,34 @@ def test_estimate_is_not_written_as_a_snapshot(live_env):
     assert daily == 0
 
 
+def test_capture_prefers_view_categories_over_radarr_only_lists(live_env):
+    cfg, store, _mon, _fake = live_env
+    # Simulate a live instance where Plex has untracked movies/TV on disk beyond Radarr/Sonarr.
+    store.save_library_state(
+        view={
+            "summary": {
+                "categories": [
+                    {"key": "movies", "bytes": 500 * GiB},
+                    {"key": "tv", "bytes": 250 * GiB},
+                    {"key": "music", "bytes": 50 * GiB},
+                    {"key": "downloads", "bytes": 10 * GiB},
+                    {"key": "junk", "bytes": 5 * GiB},
+                    {"key": "other", "bytes": 35 * GiB},
+                ]
+            }
+        }
+    )
+    radarr_only = [{"id": 1, "sizeOnDisk": 8 * GiB}]
+    sonarr_only = [{"id": 1, "statistics": {"sizeOnDisk": 8 * GiB}}]
+    row = snapshots.capture(cfg, store, NOW, movies=radarr_only, series=sonarr_only)
+    assert row["movies"] == 500 * GiB
+    assert row["tv"] == 250 * GiB
+    assert row["music"] == 50 * GiB
+    assert row["downloads"] == 10 * GiB
+    assert row["junk"] == 5 * GiB
+    assert row["other"] == 35 * GiB
+
+
 def test_history_request_reads_stored_rows_only(live_env):
     cfg, store, mon, fake = live_env
     assert store.latest_library_hourly() is None
@@ -182,11 +220,14 @@ def test_history_request_reads_stored_rows_only(live_env):
     body = client.get("/headroom/api/library/history?range=7d").get_json()
     assert store.latest_library_hourly() is None
     assert body["points"] == []
+    assert body["estimated"] == []
+    assert body["estimate_note"] is None
     assert len(fake.calls) == before
     snapshots.capture(cfg, store, NOW)
     body = client.get("/headroom/api/library/history?range=7d").get_json()
-    assert body["points"]
-    assert any(body["estimated"])
+    assert len(body["points"]) == 1
+    assert body["estimated"] == [False]
+    assert body["estimate_note"] is None
 
 
 def test_fixture_history_stays_on_sample_data(tmp_path, monkeypatch):

@@ -78,9 +78,10 @@
     </div>
     <fieldset class="segmented" data-range>
       <legend class="sr-only">Time range</legend>
-      <label><input type="radio" name="range" value="7d"><span>Week</span></label>
+      <label><input type="radio" name="range" value="24h"><span>Day</span></label>
+      <label><input type="radio" name="range" value="7d" checked><span>Week</span></label>
       <label><input type="radio" name="range" value="30d"><span>Month</span></label>
-      <label><input type="radio" name="range" value="90d" checked><span>3 months</span></label>
+      <label><input type="radio" name="range" value="90d"><span>3 months</span></label>
       <label><input type="radio" name="range" value="1y"><span>Year</span></label>
     </fieldset>
   </div>
@@ -93,10 +94,6 @@
     <li><i class="swatch seg-downloads" aria-hidden="true"></i>Downloads</li>
     <li><i class="swatch seg-junk" aria-hidden="true"></i>Junk &amp; caches</li>
     <li><i class="dash" aria-hidden="true"></i>Capacity</li>
-    <li data-estimate-key hidden>
-      <i class="swatch estimate" aria-hidden="true"></i>
-      Estimated data is shown in lighter colours
-    </li>
   </ul>
   <details class="explain">
     <summary>Show as a table</summary>

@@ -478,23 +478,14 @@ button.space-row { cursor: pointer; }
 .chart .band-downloads { fill: var(--cat-downloads); }
 .chart .band-junk { fill: var(--cat-junk); }
 .chart .band { opacity: 0.82; stroke: var(--surface); stroke-width: 1; forced-color-adjust: none; }
-.chart .band.is-estimate { opacity: 0.38; stroke-dasharray: 4 3; stroke: currentColor; }
-.chart .band-movies.is-estimate { color: var(--cat-movies); }
-.chart .band-tv.is-estimate { color: var(--cat-tv); }
-.chart .band-music.is-estimate { color: var(--cat-music); }
-.chart .band-other.is-estimate { color: var(--cat-other); }
-.chart .band-downloads.is-estimate { color: var(--cat-downloads); }
-.chart .band-junk.is-estimate { color: var(--cat-junk); }
 .chart .capacity-line { fill: none; stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 4 4; }
 .chart .cross { stroke: var(--text); stroke-width: 1; }
 .tip { position: absolute; z-index: 2; pointer-events: none; min-width: 140px; padding: 8px 12px; border-radius: var(--radius-m); background: var(--surface-2); box-shadow: var(--glass-shadow); font-size: 0.75rem; white-space: nowrap; }
 .tip p { display: flex; justify-content: space-between; gap: var(--space-3); }
-.tip .tip-note { display: block; max-width: 220px; white-space: normal; color: var(--text-2); margin-top: 6px; }
 .tip b { display: block; }
 .chart-key { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); margin-top: var(--space-3); font-size: 0.8125rem; }
 .chart-key li { display: inline-flex; align-items: center; gap: 6px; }
 .chart-key .dash { width: 14px; border-top: 2px dashed var(--text-2); }
-.chart-key .estimate { opacity: 0.45; outline: 1px dashed var(--text-2); outline-offset: -1px; background: var(--cat-other); }
 .chart-table { width: max-content; min-width: 100%; margin-top: var(--space-2); border-collapse: collapse; font-size: 0.75rem; }
 .chart-table th, .chart-table td { padding: 6px 10px; text-align: right; border-bottom: 0.5px solid var(--separator); color: var(--text); }
 .chart-table th:first-child, .chart-table td:first-child { text-align: left; padding-left: 0; }
@@ -961,6 +952,7 @@ button.dir:hover .dir-name { color: var(--accent); }
   .big-item + .big-item::before { left: var(--space-3); }
 
   .card-head .segmented { align-self: stretch; width: 100%; }
+  .card-head .segmented label > span { padding: 5px 4px; font-size: 0.75rem; }
   .disclose-body { padding-left: var(--space-4); }
 
   /* Partial-height sheets sit inset from the screen edges. */

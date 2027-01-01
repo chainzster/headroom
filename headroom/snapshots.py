@@ -1,8 +1,8 @@
 """Hourly Movies / TV / Other snapshots and the usage-chart series.
 
 Hourly rows stay for 30 days. After that, each UTC day is replaced by that
-day's last hourly snapshot and kept indefinitely. Dates before the first
-real snapshot are estimated from files still on disk and are not stored.
+day's last hourly snapshot and kept indefinitely. Only real recorded
+snapshots are returned to the chart.
 """
 
 from __future__ import annotations
@@ -25,12 +25,8 @@ log = logging.getLogger("headroom.snapshots")
 HOUR = 3600
 DAY = 86400
 HOURLY_KEEP_DAYS = 30
-RANGES = {"7d": 7 * DAY, "30d": 30 * DAY, "90d": 90 * DAY, "1y": 365 * DAY}
-SHORT_RANGES = ("7d", "30d")
-ESTIMATE_NOTE = (
-    "The lighter dashed stretch is an estimate from files still on disk. "
-    "Titles deleted before Headroom started recording are unknown."
-)
+RANGES = {"24h": DAY, "7d": 7 * DAY, "30d": 30 * DAY, "90d": 90 * DAY, "1y": 365 * DAY}
+SHORT_RANGES = ("24h", "7d", "30d")
 
 _LOCK = threading.Lock()
 
@@ -81,7 +77,7 @@ def maybe_capture(cfg: Config, store: Store, now: Optional[int] = None) -> Optio
 
 def capture(cfg: Config, store: Store, now: Optional[int] = None,
             movies: Optional[List[Dict]] = None, series: Optional[List[Dict]] = None) -> Dict:
-    """Read quota, Radarr and Sonarr, then store one hourly row."""
+    """Read quota and store one hourly row using consistent on-disk category totals."""
     stamp = int(now if now is not None else time.time())
     latest = store.latest_library_hourly()
     if latest and hour_start(latest["ts"]) == hour_start(stamp):
@@ -92,7 +88,7 @@ def capture(cfg: Config, store: Store, now: Optional[int] = None,
     if total <= 0:
         log.warning("Skipping hourly snapshot because quota total is unknown")
         return latest or {}
-    if movies is None or series is None:
+    if (movies is None or series is None) and not _has_store_category_split(store):
         movies, series = _library_lists(cfg, store, stamp)
     with _LOCK:
         latest = store.latest_library_hourly()
@@ -131,26 +127,13 @@ def chart_payload(cfg: Config, store: Store, rng: str,
     grain = grain_for(rng)
     since = stamp - RANGES[rng]
     recorded = _recorded_points(store, since, stamp, grain)
-    first_real = store.first_library_ts()
-    estimated_rows: List[Dict] = []
-    if first_real is None or first_real > since:
-        estimated_rows = _estimate_points(cfg, store, since, first_real, stamp, grain)
-    points = []
-    estimated = []
-    for row in estimated_rows:
-        points.append(_point(row))
-        estimated.append(True)
-    for row in recorded:
-        if first_real is not None and row["ts"] < first_real:
-            continue
-        points.append(_point(row))
-        estimated.append(False)
+    points = [_point(row) for row in recorded]
     return {
         "range": rng,
         "grain": grain,
         "points": points,
-        "estimated": estimated,
-        "estimate_note": ESTIMATE_NOTE if any(estimated) else None,
+        "estimated": [False] * len(points),
+        "estimate_note": None,
     }
 
 
@@ -165,7 +148,12 @@ def _recorded_points(store: Store, since: int, now: int, grain: str) -> List[Dic
         current = by_day.get(day)
         if current is None or row["ts"] >= current["ts"]:
             by_day[day] = row
-    return [by_day[day] for day in sorted(by_day) if by_day[day]["ts"] >= since or day >= day_start(since)]
+    daily = [by_day[day] for day in sorted(by_day) if by_day[day]["ts"] >= since or day >= day_start(since)]
+    if len(daily) < 2:
+        hourly = store.library_hourly_since(since)
+        if len(hourly) >= 2:
+            return hourly
+    return daily
 
 
 def _estimate_points(cfg: Config, store: Store, since: int, first_real: Optional[int],
@@ -305,11 +293,57 @@ def _quota_pair(cfg: Config, store: Store) -> Tuple[int, int]:
     return int(live.used), int(live.total)
 
 
-def _split_from_store(store: Store, movies: List[Dict], series: List[Dict], used: int) -> Dict[str, int]:
+def _view_category_split(store: Optional[Store]) -> Optional[Dict[str, int]]:
+    if store is None:
+        return None
+    meta = store.library_meta()
+    cats = (((meta or {}).get("view") or {}).get("summary") or {}).get("categories") or []
+    if not isinstance(cats, list) or not cats:
+        return None
+    found = {}
+    for row in cats:
+        if isinstance(row, dict) and row.get("key") in categories.KEYS:
+            found[str(row["key"])] = max(int(row.get("bytes") or 0), 0)
+    if "movies" not in found and "tv" not in found:
+        return None
+    split = categories.empty()
+    for key in ("movies", "tv", "music", "downloads", "junk"):
+        split[key] = found.get(key, 0)
+    return split
+
+
+def _has_store_category_split(store: Optional[Store]) -> bool:
+    if _view_category_split(store) is not None:
+        return True
+    if store is None:
+        return False
+    state = store.library_state()
+    quota = ((state or {}).get("payloads") or {}).get("quota.json") or {}
+    return quota.get("movies_bytes") is not None
+
+
+def _split_from_store(store: Store, movies: Optional[List[Dict]], series: Optional[List[Dict]],
+                      used: int) -> Dict[str, int]:
+    view_split = _view_category_split(store)
+    if view_split is not None:
+        split = dict(view_split)
+        split["other"] = max(
+            int(used) - split["movies"] - split["tv"] - split["music"] - split["downloads"] - split["junk"],
+            0,
+        )
+        return split
     state = store.library_state() if store is not None else None
     quota = ((state or {}).get("payloads") or {}).get("quota.json") or {}
-    if quota.get("movies_bytes") is not None and movies is None and series is None:
-        return categories.from_quota(quota, used=used)
+    if quota.get("movies_bytes") is not None:
+        base = categories.from_quota(quota)
+        split = categories.empty()
+        for key in ("movies", "tv", "music", "downloads", "junk"):
+            split[key] = max(int(base.get(key) or 0), 0)
+        split["other"] = max(
+            int(used) - split["movies"] - split["tv"] - split["music"] - split["downloads"] - split["junk"],
+            0,
+        )
+        return split
     split = categories.empty()
     split["movies"] = movie_bytes(movies) if movies is not None else int(quota.get("movies_bytes") or 0)
     split["tv"] = tv_bytes(series) if series is not None else int(quota.get("tv_bytes") or 0)

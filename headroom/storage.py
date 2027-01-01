@@ -211,6 +211,7 @@ class Store:
         self._state_cache = None
         self._meta_cache = None
         self._blob_cache = None
+        self._poster_index_cache = None
         self._local = threading.local()
         self._conns = []
         self._conns_lock = threading.Lock()
@@ -613,6 +614,7 @@ class Store:
             self._state_cache = None
             self._meta_cache = None
             self._blob_cache = None
+            self._poster_index_cache = None
 
     def _read_blobs(self) -> Dict:
         with self._cache_lock:
@@ -632,18 +634,26 @@ class Store:
         with self._cache_lock:
             if self._cache_gen == gen:
                 self._blob_cache = blobs
+                self._poster_index_cache = blobs.get("poster_index")
         return blobs
 
     def poster_index(self) -> Optional[Dict]:
         with self._cache_lock:
+            if self._poster_index_cache is not None:
+                return self._poster_index_cache
             blobs = self._blob_cache
+            gen = self._cache_gen
         if blobs is not None:
             return blobs.get("poster_index")
         with self._connect() as db:
             row = db.execute("SELECT poster_index FROM library_blobs WHERE id = 1").fetchone()
         if not row or not row[0]:
             return None
-        return json.loads(row[0])
+        parsed = json.loads(row[0])
+        with self._cache_lock:
+            if self._cache_gen == gen:
+                self._poster_index_cache = parsed
+        return parsed
 
     def library_state(self) -> Optional[Dict]:
         with self._cache_lock:

@@ -3129,10 +3129,19 @@ def directories_payload(path: str = "") -> Dict:
 
 
 def history_payload(rng: str) -> Dict:
-    if rng not in ("7d", "30d", "90d", "1y"):
+    if rng not in ("24h", "7d", "30d", "90d", "1y"):
         rng = "90d"
-    points = list((_load("quota.json").get("history") or {}).get(rng) or [])
-    return {"range": rng, "grain": "hourly" if rng in ("7d", "30d") else "daily",
+    history = _load("quota.json").get("history") or {}
+    if rng == "24h" and "24h" not in history:
+        week = list(history.get("7d") or [])
+        if week:
+            cutoff = week[-1][0] - 86400
+            points = [p for p in week if p[0] >= cutoff]
+        else:
+            points = []
+    else:
+        points = list(history.get(rng) or [])
+    return {"range": rng, "grain": "hourly" if rng in ("24h", "7d", "30d") else "daily",
             "points": points, "estimated": [False] * len(points), "estimate_note": None}
 
 
