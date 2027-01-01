@@ -2656,13 +2656,6 @@
       toastTimer = setTimeout(function () { toast.hidden = true; }, 7000);
     }
     syncSwapCounts(jobs || {});
-    var pill = $("[data-swap-pill]");
-    if (pill) {
-      pill.hidden = !active;
-      var text = active + " swap" + (active === 1 ? "" : "s") + " in progress";
-      if (queued) text += " · " + queued + " queued";
-      $("[data-swap-pill-text]", pill).textContent = text;
-    }
     return active;
   }
 

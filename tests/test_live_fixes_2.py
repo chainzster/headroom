@@ -413,10 +413,10 @@ def test_swap_status_layout_is_separate_wrapping_row_and_page_cannot_scroll_side
     assert "white-space: normal;" in rules
     assert "overflow-wrap: anywhere;" in rules
     assert "overflow-x: clip;" in rules
-    assert ".main > .swap-pill" in rules and "position: static;" in rules
+    assert ".swap-pill" not in css
     assert 'mark.className = "swap-inline swap-row-status";' in js
     assert "job.dismissed" in js
-    assert base.index('<main id="main"') < base.index("data-swap-pill") < base.index("</main>")
+    assert "data-swap-pill" not in base
     for name in ("look.html", "oversized.html"):
         template = (ROOT / "headroom/templates/preview" / name).read_text()
         assert "data-swap-candidate" in template

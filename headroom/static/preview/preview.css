@@ -1674,16 +1674,7 @@ a.icon-btn { text-decoration: none; }
 }
 
 /* Background swap status */
-.swap-pill {
-  position: fixed; z-index: 40; left: 50%; transform: translateX(-50%);
-  bottom: calc(84px + env(safe-area-inset-bottom));
-  display: flex; align-items: center; gap: 8px;
-  padding: 8px 14px; border-radius: 999px;
-  background: var(--surface); color: var(--text);
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.18);
-  font-size: 0.8125rem; font-weight: 600; white-space: nowrap;
-}
-.swap-pill .spinner, .swap-inline .spinner {
+.swap-inline .spinner {
   width: 14px; height: 14px; flex: none; box-sizing: border-box;
   border-color: var(--fill-strong); border-top-color: var(--accent);
 }
@@ -1693,9 +1684,6 @@ a.icon-btn { text-decoration: none; }
 .toast { white-space: pre-line; }
 .nav a, .reclaim-tabs a { -webkit-tap-highlight-color: var(--accent-tint); touch-action: manipulation; }
 .nav a:active { background: var(--accent-tint); }
-@media (min-width: 900px) {
-  .swap-pill { left: auto; right: 24px; transform: none; bottom: 24px; }
-}
 
 /* Navigation progress */
 .nav-progress {
@@ -1753,13 +1741,6 @@ a.is-pressed, .nav-list a:active, .reclaim-tabs a:active {
 }
 
 /* Keep completion and activity messages separate. */
-body:has(.swap-pill:not([hidden])) .toast-region {
-  bottom: calc(140px + env(safe-area-inset-bottom));
-  z-index: 50;
-}
-@media (min-width: 860px) {
-  body:has(.swap-pill:not([hidden])) .toast-region { bottom: 100px; }
-}
 .nav-progress { background: var(--accent-tint); }
 
 /* Keep swap status separate from metadata, across the full row. */
@@ -1810,21 +1791,6 @@ li[data-id] > [data-replace-pending] button {
   white-space: normal;
 }
 li[data-id] > [data-replace-pending][hidden] { display: none !important; }
-
-/* The progress summary takes its own space in the page instead of covering rows. */
-.main > .swap-pill {
-  position: static;
-  z-index: auto;
-  transform: none;
-  display: flex;
-  width: fit-content;
-  max-width: 100%;
-  margin: 0 0 var(--space-4);
-  white-space: normal;
-  overflow-wrap: anywhere;
-  box-shadow: none;
-}
-.main > .swap-pill[hidden] { display: none !important; }
 
 @media (max-width: 560px) {
   .app { display: block; }
