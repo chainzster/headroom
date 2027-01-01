@@ -442,9 +442,15 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict,
             raise ReplaceError(service + " search timed out. Try again.", 504) from None
         raise ReplaceError(service + " search failed: " + str(exc), 502) from None
     runtime_min = int(entry.get("_runtime_min") or 0)
+    short_warns = {
+        "Only low-bitrate releases available": "Low bitrate",
+        "Only micro-encode releases available": "Micro-encode",
+        "Only low-quality releases available": "Low quality",
+    }
     ranked = _rank(found, runtime_min)[:12]
     for rel in ranked:
-        rel["warning"] = _auto_swap_problem(rel, runtime_min=runtime_min, efficient=efficient, swap=swap)
+        w = _auto_swap_problem(rel, runtime_min=runtime_min, efficient=efficient, swap=swap)
+        rel["warning"] = short_warns.get(w, w)
     payload = {
         "id": item_id,
         "title": entry.get("title"),
@@ -458,7 +464,8 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict,
     if not payload["releases"] and efficient and not swap and str(item_id).startswith("movie-") and diag["fallback"]:
         fbs = _rank(diag["fallback"], runtime_min)[:12]
         for rel in fbs:
-            rel["warning"] = _auto_swap_problem(rel, runtime_min=runtime_min, efficient=efficient, swap=swap) or "Non-HEVC copy"
+            w = _auto_swap_problem(rel, runtime_min=runtime_min, efficient=efficient, swap=swap) or "Non-HEVC copy"
+            rel["warning"] = short_warns.get(w, w)
         payload["releases"] = fbs
         payload["message"] = "No HEVC or AV1 release at the same resolution. A smaller copy in another format is available."
     if manual and len(payload["releases"]) < 15:

@@ -2707,9 +2707,10 @@ li[data-id] > [data-replace-pending][hidden] { display: none !important; }
     gap: 2px;
   }
   .act-tech-row dd { text-align: left; }
-  .act-seg-btn { padding: 6px 8px; font-size: 0.75rem; }
+  .act-seg-btn { padding: 6px 5px; font-size: 0.7rem; gap: 3px; flex: 1 1 auto; }
+  .act-seg-count { font-size: 0.65rem; }
   .activity-log-list .activity-log-row { gap: 10px; }
-  .act-filter-seg { margin-left: -2px; margin-right: -2px; }
+  .act-filter-seg { margin-left: -2px; margin-right: -2px; gap: 1px; }
 }
 
 /* ---------- Activity Cancel Button ---------- */
@@ -2762,31 +2763,84 @@ li[data-id] > [data-replace-pending][hidden] { display: none !important; }
   gap: 8px;
   padding: var(--space-3) var(--space-4);
 }
-.attempted-swap-body .look-row {
+.attempted-swap-body .look-row,
+.attempted-swap-body .look-row.has-art,
+.ignored-swap-item .look-row.has-art {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
   padding: 0;
+}
+.attempted-swap-body .look-row.has-art .art,
+.ignored-swap-item .look-row.has-art .art {
+  grid-column: 1;
+  grid-row: 1;
+}
+.attempted-swap-body .look-row.has-art .row-text,
+.ignored-swap-item .look-row.has-art .row-text {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+}
+.attempted-swap-body .look-row.has-art .row-value,
+.ignored-swap-item .look-row.has-art .row-value {
+  grid-column: 3;
+  grid-row: 1;
+  align-self: start;
+  white-space: nowrap;
 }
 .attempted-swap-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding-left: 52px;
+}
+.attempted-swap-actions .btn-small {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 0.8125rem;
+}
+.attempted-swap-actions .btn-quiet {
+  background: var(--fill);
+  color: var(--text);
+}
+.attempted-swap-actions .btn-quiet:hover {
+  background: color-mix(in srgb, var(--fill) 70%, var(--text) 12%);
 }
 .attempted-swap-actions .row-menu {
   position: static;
   margin-left: auto;
 }
-.ignored-swap-item .look-row {
+.ignored-swap-item {
   padding: var(--space-3) var(--space-4);
+}
+.ignored-swap-item .look-row.has-art .btn {
+  grid-column: 3;
+  grid-row: 1;
+  align-self: center;
+  margin: 0;
+}
+.ignored-swap-item .look-row.has-art {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+.ignored-swap-item .look-row.has-art .btn {
+  grid-column: 4;
 }
 
 /* ---------- Manual Swap Sheet ---------- */
 
 .manual-swap-sheet .sheet-head > div {
+  grid-column: 2;
+  grid-row: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 2px;
+  text-align: center;
 }
 .manual-swap-sheet .sheet-head h2 {
   overflow-wrap: anywhere;
@@ -2873,7 +2927,16 @@ li[data-id] > [data-replace-pending][hidden] { display: none !important; }
 
 @media (max-width: 640px) {
   .attempted-swap-body { padding: var(--space-3); }
-  .attempted-swap-actions { padding-left: 0; }
+  .attempted-swap-actions { padding-left: 0; gap: 6px; }
+  .attempted-swap-actions .btn-small { min-height: 34px; padding: 5px 10px; font-size: 0.78rem; }
+  .attempted-swap-actions .btn-primary.btn-small { min-height: 34px; }
+  .ignored-swap-item { padding: var(--space-3); }
+  .ignored-swap-item .look-row.has-art {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 6px;
+  }
+  .ignored-swap-item .look-row.has-art .row-value { grid-column: 3; grid-row: 1; align-self: start; }
+  .ignored-swap-item .look-row.has-art .btn { grid-column: 2 / span 2; grid-row: 2; justify-self: start; }
   .swap-subtabs { max-width: none; }
   .manual-release-card {
     flex-direction: column;
