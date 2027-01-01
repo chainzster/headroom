@@ -2711,3 +2711,183 @@ li[data-id] > [data-replace-pending][hidden] { display: none !important; }
   .activity-log-list .activity-log-row { gap: 10px; }
   .act-filter-seg { margin-left: -2px; margin-right: -2px; }
 }
+
+/* ---------- Activity Cancel Button ---------- */
+
+.activity-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.activity-row-wrap > .activity-row {
+  flex: 1;
+  min-width: 0;
+}
+.activity-cancel-btn {
+  flex: none;
+  margin-right: 2px;
+  color: var(--danger-text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.activity-cancel-btn:hover {
+  background: var(--crit-tint);
+  color: var(--danger-text);
+}
+
+/* ---------- Swap Subtabs (To swap / Attempted / Ignored) ---------- */
+
+.swap-subtabs {
+  margin: var(--space-3) 0 var(--space-4);
+  max-width: 440px;
+}
+.swap-tab-note {
+  margin: 0 0 var(--space-3);
+  font-size: 0.85rem;
+  line-height: 1.42;
+  color: var(--text-2);
+}
+.attempted-swaps-list,
+.ignored-swaps-list {
+  margin: 0;
+}
+.attempted-swap-item {
+  display: block;
+  padding: 0;
+}
+.attempted-swap-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: var(--space-3) var(--space-4);
+}
+.attempted-swap-body .look-row {
+  padding: 0;
+}
+.attempted-swap-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-left: 52px;
+}
+.attempted-swap-actions .row-menu {
+  position: static;
+  margin-left: auto;
+}
+.ignored-swap-item .look-row {
+  padding: var(--space-3) var(--space-4);
+}
+
+/* ---------- Manual Swap Sheet ---------- */
+
+.manual-swap-sheet .sheet-head > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.manual-swap-sheet .sheet-head h2 {
+  overflow-wrap: anywhere;
+}
+.manual-swap-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: var(--space-6) var(--space-4);
+  color: var(--text-2);
+  font-size: 0.9rem;
+}
+.manual-swap-note {
+  margin-bottom: var(--space-3);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--warn-tint);
+  color: var(--warn-text);
+  font-size: 0.84rem;
+  line-height: 1.4;
+}
+.manual-release-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.manual-release-card {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 0.5px solid var(--separator);
+  min-width: 0;
+}
+.manual-release-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.manual-release-title {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.manual-release-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: var(--text-2);
+}
+.manual-release-save {
+  color: var(--ok-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.manual-warn-pill {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: var(--capsule);
+  background: var(--warn-tint);
+  color: var(--warn-text);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.manual-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: var(--space-3);
+}
+
+@media (max-width: 640px) {
+  .attempted-swap-body { padding: var(--space-3); }
+  .attempted-swap-actions { padding-left: 0; }
+  .swap-subtabs { max-width: none; }
+  .manual-release-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .manual-release-card .btn {
+    align-self: flex-end;
+  }
+  .activity-row-wrap {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .activity-cancel-btn {
+    padding: 5px 10px;
+    font-size: 0.78rem;
+  }
+}

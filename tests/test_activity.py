@@ -624,3 +624,421 @@ def test_service_audit_trail_recording_in_replace_and_removal(tmp_path):
         store.close()
 
 
+def _login_and_csrf(client):
+    r = client.post(
+        "/headroom/api/auth/login",
+        json={"username": "admin", "password": "test-secret-pw"},
+    )
+    assert r.status_code == 200
+    with client.session_transaction() as sess:
+        csrf = sess.get("csrf") or "test-csrf-token"
+        sess["csrf"] = csrf
+    return {"X-CSRF-Token": csrf}
+
+
+def test_attempted_and_ignored_swap_tabs_and_estimates(tmp_path, monkeypatch):
+    import time
+    from headroom.preview import model
+
+    app, cfg, store, _mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    try:
+        headers = _login_and_csrf(client)
+        now = int(time.time())
+        view = {
+            "now": now,
+            "quota_raw": {"used": 0, "total": 100 * G, "free": 100 * G, "percent": 0.0, "change_24h": None, "change_7d": None, "ts": now},
+            "percent_raw": 0.0,
+            "entries": [
+                {"id": "movie-fail", "kind": "movie", "title": "Director's <script>alert(1)</script> Cut", "bytes": 10 * G, "status": "ranked", "kept": False},
+                {"id": "movie-skip", "kind": "movie", "title": "Skipped Film", "bytes": 10 * G, "status": "ranked", "kept": False},
+                {"id": "movie-cancel", "kind": "movie", "title": "Cancelled Film", "bytes": 10 * G, "status": "ranked", "kept": False},
+                {"id": "movie-changed", "kind": "movie", "title": "Changed Film", "bytes": 12 * G, "status": "ranked", "kept": False},
+                {"id": "movie-active", "kind": "movie", "title": "Active Film", "bytes": 10 * G, "status": "ranked", "kept": False},
+            ],
+            "oversized": [
+                {"id": "movie-fail", "kind": "movie", "title": "Director's <script>alert(1)</script> Cut", "bytes": 10 * G,
+                 "typical_bytes": 4 * G, "savings_bytes": 6 * G, "ratio": 2.5, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+                {"id": "movie-skip", "kind": "movie", "title": "Skipped Film", "bytes": 10 * G,
+                 "typical_bytes": 4 * G, "savings_bytes": 4 * G, "ratio": 2.5, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+                {"id": "movie-cancel", "kind": "movie", "title": "Cancelled Film", "bytes": 10 * G,
+                 "typical_bytes": 4 * G, "savings_bytes": 3 * G, "ratio": 2.5, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+                {"id": "movie-changed", "kind": "movie", "title": "Changed Film", "bytes": 12 * G,
+                 "typical_bytes": 4 * G, "savings_bytes": 2 * G, "ratio": 3.0, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+                {"id": "movie-active", "kind": "movie", "title": "Active Film", "bytes": 10 * G,
+                 "typical_bytes": 4 * G, "savings_bytes": 5 * G, "ratio": 2.5, "quality": "1080p", "resolution": "1080p", "codec": "H.264", "links_src": {}},
+            ],
+            "summary": {"suggested_bytes": 0, "suggested_count": 0, "never_bytes": 0, "never_count": 0,
+                        "oversized_bytes": 20 * G, "oversized_count": 5, "categories": [], "junk_bytes": 0},
+            "tree": {"name": "Used", "bytes": 0, "total": 0, "free": 0, "children": []},
+            "chart": {"name": "Used", "bytes": 0, "total": 0, "free": 0, "children": []},
+            "report": {"leftovers": {"enabled": False, "error": None, "items": [], "torrents": 0},
+                       "junk": [], "files": [], "duplicates": []},
+            "scan": {"ts": now, "total": 0},
+            "look": {
+                "h264": {
+                    "count": 5, "bytes": 52 * G, "saving_bytes": 20 * G,
+                    "items": [
+                        {"id": "movie-fail", "kind": "movie", "title": "Director's <script>alert(1)</script> Cut", "bytes": 10 * G, "saving_bytes": 6 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                        {"id": "movie-skip", "kind": "movie", "title": "Skipped Film", "bytes": 10 * G, "saving_bytes": 4 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                        {"id": "movie-cancel", "kind": "movie", "title": "Cancelled Film", "bytes": 10 * G, "saving_bytes": 3 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                        {"id": "movie-changed", "kind": "movie", "title": "Changed Film", "bytes": 12 * G, "saving_bytes": 2 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                        {"id": "movie-active", "kind": "movie", "title": "Active Film", "bytes": 10 * G, "saving_bytes": 5 * G, "quality": "1080p", "codec": "H.264", "links_src": {}},
+                    ],
+                },
+                "uhd": {"count": 0, "bytes": 0, "items": []},
+                "incomplete": {"count": 0, "bytes": 0, "items": []},
+                "duplicates": {"count": 0, "bytes": 0, "items": []},
+                "music": {"count": 0, "bytes": 0, "items": []},
+            },
+            "library_fixes": {"count": 0, "bytes": 0, "groups": []},
+            "category_events": [],
+            "watch_version": model.WATCH_VERSION,
+        }
+        monkeypatch.setattr(library, "activate", lambda c, s=None: (model.set_live(True), model.use_runtime(None, now, view), "live")[2])
+        monkeypatch.setattr(library, "maybe_ui_refresh", lambda c, s=None: None)
+        monkeypatch.setattr(library, "start_warm", lambda *a, **k: None)
+
+        store.save_replace_job("movie-fail", {"state": "failed", "current_bytes": 10 * G, "message": "Download stalled", "finished_at": now - 10})
+        store.save_replace_job("movie-skip", {"state": "no_release", "current_bytes": 10 * G, "message": "Only low-bitrate releases available", "finished_at": now - 20})
+        store.save_replace_job("movie-cancel", {"state": "cancelled", "current_bytes": 10 * G, "message": "Cancelled by user", "finished_at": now - 5})
+        # File size on disk changed >2% since attempt (10 GB -> 12 GB), so it returns to To swap
+        store.save_replace_job("movie-changed", {"state": "no_release", "current_bytes": 10 * G, "message": "No smaller release found", "finished_at": now - 30})
+
+        for path in ("/headroom/reclaim/oversized?_full=1", "/headroom/reclaim/older?_full=1"):
+            html = client.get(path).data.decode("utf-8")
+            active_panel = html.split('data-swap-panel="active"')[1].split('data-swap-panel="attempted"')[0]
+            attempted_panel = html.split('data-swap-panel="attempted"')[1].split('data-swap-panel="ignored"')[0]
+            # 3 active: cancelled (3G) + changed (2G) + active (5G) = 10.0 GB
+            assert "10.0" in html and "20.0" not in html
+            assert "Active Film" in active_panel
+            assert "Cancelled Film" in active_panel
+            assert "Changed Film" in active_panel
+            assert "movie-fail" not in active_panel
+            assert "movie-skip" not in active_panel
+            assert "movie-fail" in attempted_panel
+            assert "movie-skip" in attempted_panel
+            assert "<script>alert(1)</script>" not in html
+            assert "&lt;script&gt;alert(1)&lt;/script&gt;" in attempted_panel
+            assert "data-links-json='" in attempted_panel
+            assert "Download stalled" in attempted_panel
+            assert "Only low-bitrate releases available" in attempted_panel
+
+        # Ignore endpoint enforces CSRF
+        no_csrf = client.post("/headroom/api/replace/ignore", json={"id": "movie-active", "ignore": True})
+        assert no_csrf.status_code == 400
+
+        r_ig = client.post(
+            "/headroom/api/replace/ignore",
+            json={"id": "movie-active", "ignore": True, "title": "Active Film", "bytes": 10 * G, "reason": "Keep remux"},
+            headers=headers,
+        )
+        assert r_ig.status_code == 200
+        assert "movie-active" in store.swap_ignored()
+
+        over_ig = client.get("/headroom/reclaim/oversized?_full=1").data.decode("utf-8")
+        ignored_panel = over_ig.split('data-swap-panel="ignored"')[1]
+        active_panel = over_ig.split('data-swap-panel="active"')[1].split('data-swap-panel="attempted"')[0]
+        assert "movie-active" not in active_panel
+        assert "movie-active" in ignored_panel
+        assert "Keep remux" in ignored_panel
+        # Remaining active estimate = cancelled (3G) + changed (2G) = 5.0 GB
+        assert "5.0" in over_ig
+
+        # Un-ignore restores title to To swap
+        r_un = client.post("/headroom/api/replace/ignore", json={"id": "movie-active", "ignore": False}, headers=headers)
+        assert r_un.status_code == 200
+        assert "movie-active" not in store.swap_ignored()
+        over_restored = client.get("/headroom/reclaim/oversized?_full=1").data.decode("utf-8")
+        assert "movie-active" in over_restored.split('data-swap-panel="active"')[1].split('data-swap-panel="attempted"')[0]
+    finally:
+        store.close()
+
+
+def test_manual_swap_search_and_grab_metadata(tmp_path, monkeypatch):
+    import time
+    from headroom import replace
+    from headroom.preview import model
+
+    app, cfg, store, _mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    try:
+        headers = _login_and_csrf(client)
+        now = int(time.time())
+        view = {
+            "now": now,
+            "entries": [
+                {"id": "movie-1", "kind": "movie", "title": "Manual Movie", "bytes": 10 * G, "quality": "1080p", "_runtime_min": 100, "status": "ranked", "kept": False},
+                {"id": "season-10-1", "kind": "season", "title": "Manual Show S1", "bytes": 20 * G, "quality": "1080p", "_runtime_min": 400, "status": "ranked", "kept": False},
+            ],
+            "oversized": [],
+            "summary": {},
+            "tree": {"name": "Used", "bytes": 0, "total": 0, "free": 0, "children": []},
+            "look": model.build_look([]),
+            "watch_version": model.WATCH_VERSION,
+        }
+        monkeypatch.setattr(library, "activate", lambda c, s=None: (model.set_live(True), model.use_runtime(None, now, view), "live")[2])
+        monkeypatch.setattr(library, "maybe_ui_refresh", lambda c, s=None: None)
+        monkeypatch.setattr(library, "source_of", lambda c: "live")
+
+        class FakeRadarr:
+            def __init__(self, *a, **k):
+                pass
+            def movie(self, mid):
+                return {"id": mid, "originalLanguage": {"name": "English"}, "movieFile": {}}
+            def quality_profiles(self):
+                return []
+            def releases(self, mid):
+                return [
+                    # Smaller H.264 release (non-HEVC warning)
+                    {"guid": "g-h264", "indexerId": 1, "indexer": "Idx1", "title": "Manual.Movie.2024.1080p.WEB-DL.x264-GRP",
+                     "size": 4 * G, "seeders": 12, "videoCodec": "x264", "quality": {"quality": {"name": "WEBDL-1080p", "resolution": 1080}}, "customFormatScore": 10},
+                    # Smaller 720p HEVC (different resolution warning)
+                    {"guid": "g-720p", "indexerId": 1, "indexer": "Idx1", "title": "Manual.Movie.2024.720p.WEB-DL.x265-NTb",
+                     "size": 3 * G, "seeders": 8, "videoCodec": "x265", "quality": {"quality": {"name": "WEBDL-720p", "resolution": 720}}, "customFormatScore": 5},
+                    # Junk release — must remain excluded even in manual=1
+                    {"guid": "g-cam", "indexerId": 1, "indexer": "Idx1", "title": "Manual.Movie.2024.1080p.HDCAM.x265-BAD",
+                     "size": 2 * G, "seeders": 50, "videoCodec": "x265", "quality": {"quality": {"name": "HDTV-1080p", "resolution": 1080}}, "customFormatScore": 0},
+                    # Blocking rejection — must remain excluded even in manual=1
+                    {"guid": "g-block", "indexerId": 1, "indexer": "Idx1", "title": "Manual.Movie.2024.1080p.WEB-DL.x265-BLK",
+                     "size": 3 * G, "seeders": 10, "videoCodec": "x265", "rejected": True, "rejections": ["Unknown series"],
+                     "quality": {"quality": {"name": "WEBDL-1080p", "resolution": 1080}}, "customFormatScore": 0},
+                ]
+
+        class FakeSonarr:
+            def __init__(self, *a, **k):
+                pass
+            def series_one(self, sid):
+                return {"id": sid, "originalLanguage": {"name": "English"}}
+            def quality_profiles(self):
+                return []
+            def releases(self, series_id, season_number):
+                return [
+                    # Single-episode release — must NOT appear in season manual extras
+                    {"guid": "g-ep1", "indexerId": 2, "indexer": "IdxTV", "title": "Manual.Show.S01E01.1080p.WEB-DL.x264-GRP",
+                     "size": 1 * G, "seeders": 20, "fullSeason": False, "videoCodec": "x264",
+                     "quality": {"quality": {"name": "WEBDL-1080p", "resolution": 1080}}},
+                    # Full season pack non-HEVC — allowed in manual=1 with warning + full_season=True
+                    {"guid": "g-pack", "indexerId": 2, "indexer": "IdxTV", "title": "Manual.Show.S01.1080p.WEB-DL.x264-GRP",
+                     "size": 8 * G, "seeders": 14, "fullSeason": True, "videoCodec": "x264",
+                     "quality": {"quality": {"name": "WEBDL-1080p", "resolution": 1080}}},
+                ]
+
+        monkeypatch.setattr(replace, "Radarr", FakeRadarr)
+        monkeypatch.setattr(replace, "Sonarr", FakeSonarr)
+        monkeypatch.setattr(replace, "_episode_bundle", lambda *a, **k: [])
+
+        rm = client.get("/headroom/api/replace/search?id=movie-1&efficient=1&swap=0&manual=1")
+        assert rm.status_code == 200
+        m_rels = rm.get_json()["releases"]
+        m_guids = {r["guid"] for r in m_rels}
+        assert "g-h264" in m_guids
+        assert "g-720p" in m_guids
+        assert "g-cam" not in m_guids
+        assert "g-block" not in m_guids
+        for r in m_rels:
+            assert r.get("warning")
+
+        rs = client.get("/headroom/api/replace/search?id=season-10-1&efficient=1&swap=0&manual=1")
+        assert rs.status_code == 200
+        s_rels = rs.get_json()["releases"]
+        s_guids = {r["guid"] for r in s_rels}
+        assert "g-ep1" not in s_guids
+        assert "g-pack" in s_guids
+        pack = next(r for r in s_rels if r["guid"] == "g-pack")
+        assert pack.get("full_season") is True
+        assert pack.get("warning")
+
+        # Grab with manual release metadata (fixture mode)
+        monkeypatch.setattr(library, "source_of", lambda c: "fixture")
+        store.save_replace_job("movie-1", {"state": "no_release", "dismissed": True, "message": "Old skip"})
+        rg = client.post(
+            "/headroom/api/replace/grab",
+            json={
+                "id": "movie-1",
+                "guid": "g-h264",
+                "indexer_id": 1,
+                "release": {
+                    "title": "Manual.Movie.2024.1080p.WEB-DL.x264-GRP",
+                    "bytes": 4 * G,
+                    "saved_bytes": 6 * G,
+                    "quality": "WEBDL-1080p",
+                    "codec": "H.264",
+                    "resolution": "1080p",
+                    "indexer": "Idx1",
+                    "seeders": 12,
+                    "custom_format_score": 10,
+                    "swap_mode": "older",
+                },
+            },
+            headers=headers,
+        )
+        assert rg.status_code == 200
+        saved = store.replace_jobs()["movie-1"]
+        assert saved["manual"] is True
+        assert saved["background"] is True
+        assert saved["dismissed"] is False
+        assert saved["efficient"] is True
+        assert saved["swap"] is False
+        assert saved["swap_mode"] == "older"
+        assert saved["release_title"] == "Manual.Movie.2024.1080p.WEB-DL.x264-GRP"
+        assert saved["release_bytes"] == 4 * G
+        assert saved["saved_bytes"] == 6 * G
+        assert saved["release_indexer"] == "Idx1"
+        assert saved["release_seeders"] == 12
+        assert saved["release_cf_score"] == 10
+    finally:
+        store.close()
+
+
+def test_activity_cancel_swaps_fixes_scan_and_guards(tmp_path, monkeypatch):
+    import time
+    from headroom import replace, stalls
+
+    app, cfg, store, mon = _make_app(tmp_path, auth=True)
+    client = app.test_client()
+    try:
+        # Unauthenticated request rejected
+        assert client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-1"}).status_code == 401
+        headers = _login_and_csrf(client)
+        # Missing CSRF rejected
+        assert client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-1"}).status_code == 400
+        # Sync is not cancellable
+        assert client.post("/headroom/api/activity/cancel", json={"kind": "sync", "id": "sync"}, headers=headers).status_code == 400
+
+        with patch.object(library, "sync_status", return_value={"live": True, "running": True}):
+            snap = activity.snapshot(cfg, store, mon, mode="live", state="ready")
+            sync_row = next(it for it in snap["in_progress"] if it["kind"] == "sync")
+            assert sync_row["cancellable"] is False
+
+        now = int(time.time())
+        # 1. Queued swap cancel removes from _BG_QUEUE, persists cancelled, and advance_swap preserves it
+        store.save_replace_job("movie-q", {"state": "queued", "background": True, "efficient": True, "title": "Queued Film", "at": now})
+        with replace._BG_LOCK:
+            replace._BG_QUEUE[:] = ["movie-q"]
+            replace._CANCELLED.clear()
+        rq = client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-q"}, headers=headers)
+        assert rq.status_code == 200
+        with replace._BG_LOCK:
+            assert "movie-q" not in replace._BG_QUEUE
+            assert "movie-q" in replace._CANCELLED
+        assert store.replace_jobs()["movie-q"]["state"] == "cancelled"
+        assert replace.advance_swap(cfg, store, "movie-q") is True
+        assert store.replace_jobs()["movie-q"]["state"] == "cancelled"
+
+        snap_after = activity.snapshot(cfg, store, mon, mode="live", state="ready")
+        assert snap_after["summary"]["cancelled_swap_count"] == 1
+        assert snap_after["summary"]["not_swapped_count"] == 1
+        det_html = client.get("/headroom/activity/swap/movie-q?_full=1").data.decode("utf-8")
+        assert "Cancelled" in det_html
+        assert "Swap was cancelled" in det_html
+
+        # 2. Searching swap cancelled before grab() aborts cleanly in _bg_one
+        store.save_replace_job("movie-srch", {"state": "searching", "background": True, "efficient": True, "title": "Search Film", "at": now})
+        grab_called = []
+
+        def fake_search_and_cancel(*a, **k):
+            with replace._BG_LOCK:
+                replace._CANCELLED.add("movie-srch")
+            return {"current_bytes": 10 * G, "runtime_min": 100, "releases": [{"guid": "g1", "indexer_id": 1, "bytes": 3 * G, "saved_bytes": 7 * G, "title": "Search.Film.1080p.x265-NTb"}]}
+
+        with patch.object(library, "source_of", return_value="live"), \
+             patch.object(replace, "search", side_effect=fake_search_and_cancel), \
+             patch.object(replace, "grab", side_effect=lambda *a, **k: grab_called.append(1)):
+            replace._bg_one(cfg, store, "movie-srch")
+        assert grab_called == []
+
+        # 3. Downloading swap in live mode deletes deduplicated queue item and records services
+        store.save_replace_job("movie-55", {"state": "downloading", "background": True, "title": "DL Film", "download_id": "DL123", "at": now})
+        deleted_calls = []
+
+        class FakeClient:
+            def delete(self, path, params=None):
+                deleted_calls.append((path, params))
+
+        class FakeRadarr:
+            def __init__(self, *a, **k):
+                pass
+            def movie(self, mid):
+                return {"id": mid, "path": "/media/movies/DL Film"}
+
+        dup_rows = [
+            {"id": 55, "downloadId": "DL123", "trackedDownloadState": "downloading", "outputPath": "/downloads/DL.Film"},
+            {"id": 56, "downloadId": "dl123", "trackedDownloadState": "downloading", "outputPath": "/downloads/DL.Film"},
+        ]
+        with patch.object(library, "source_of", return_value="live"), \
+             patch.object(replace, "_queue_rows", return_value=dup_rows), \
+             patch.object(replace, "Radarr", FakeRadarr), \
+             patch.object(stalls, "client_for", return_value=FakeClient()):
+            rdl = client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-55"}, headers=headers)
+        assert rdl.status_code == 200
+        assert len(deleted_calls) == 1
+        assert deleted_calls[0] == ("/api/v3/queue/55", {"removeFromClient": "true", "blocklist": "false", "skipRedownload": "true"})
+        dl_job = store.replace_jobs()["movie-55"]
+        assert dl_job["state"] == "cancelled"
+        assert dl_job["services"]["radarr"]["status"] == "updated"
+
+        # 4. Guards: import_pending, trackedDownloadState=importing, and output inside library folder all refuse 409
+        store.save_replace_job("movie-59", {"state": "downloading", "import_pending": True, "title": "Imp Film", "at": now})
+        assert client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-59"}, headers=headers).status_code == 409
+
+        store.save_replace_job("movie-60", {"state": "downloading", "download_id": "IMP2", "title": "Imp2", "at": now})
+        with patch.object(library, "source_of", return_value="live"), \
+             patch.object(replace, "_queue_rows", return_value=[{"id": 60, "downloadId": "IMP2", "trackedDownloadState": "importing"}]), \
+             patch.object(replace, "Radarr", FakeRadarr):
+            assert client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-60"}, headers=headers).status_code == 409
+
+        store.save_replace_job("movie-61", {"state": "downloading", "download_id": "INLIB", "title": "InLib", "at": now})
+        with patch.object(library, "source_of", return_value="live"), \
+             patch.object(replace, "_queue_rows", return_value=[{"id": 61, "downloadId": "INLIB", "trackedDownloadState": "downloading", "outputPath": "/media/movies/DL Film/sub"}]), \
+             patch.object(replace, "Radarr", FakeRadarr):
+            assert client.post("/headroom/api/activity/cancel", json={"kind": "swap", "id": "movie-61"}, headers=headers).status_code == 409
+
+        # 5. Fixes job cancellation stops before remaining items and updates snapshot cancellable=False while stopping
+        with fixes._JOB_LOCK:
+            fixes._JOB_CANCEL.clear()
+            fixes._JOB.clear()
+            fixes._JOB.update({"running": True, "cancelling": False, "cancelled": False, "total": 3, "done": 0, "current": "A", "results": []})
+        rf = client.post("/headroom/api/activity/cancel", json={"kind": "fix", "id": "fixes-job"}, headers=headers)
+        assert rf.status_code == 200
+        assert fixes._JOB_CANCEL.is_set() is True
+        snap_fix = activity.snapshot(cfg, store, mon, mode="live", state="ready")
+        fix_row = next(it for it in snap_fix["in_progress"] if it["kind"] == "fix")
+        assert fix_row["cancellable"] is False
+        assert fix_row["state"] == "Stopping"
+        processed = []
+        with patch.object(fixes, "apply_fix", side_effect=lambda *a, **k: processed.append(1)):
+            fixes._run_job(cfg, store, [{"id": "1"}, {"id": "2"}], fixture=False)
+        assert processed == []
+        assert fixes.job_status()["cancelled"] is True
+        assert fixes.job_status()["running"] is False
+
+        # 6. Monitor scan cancellation terminates proc without setting scan_error
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+            def poll(self):
+                return None
+            def terminate(self):
+                self.terminated = True
+
+        proc = FakeProc()
+        mon.scanning = True
+        mon._scan_proc = proc
+        mon.scan_error = None
+        rs = client.post("/headroom/api/activity/cancel", json={"kind": "scan", "id": "scan"}, headers=headers)
+        assert rs.status_code == 200
+        assert proc.terminated is True
+        assert mon._scan_cancelled is True
+        assert mon.scan_error is None
+        with replace._BG_LOCK:
+            replace._CANCELLED.clear()
+            replace._BG_QUEUE.clear()
+        mon.scanning = False
+        mon._scan_proc = None
+        mon._scan_cancelled = False
+    finally:
+        store.close()
+
+
+

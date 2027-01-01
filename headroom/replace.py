@@ -276,27 +276,120 @@ def _no_release_reason(diag: Dict, efficient: bool, swap: bool) -> str:
     return counts.most_common(1)[0][0] if counts else "No suitable releases"
 
 
-def search(cfg: Config, item_id: str, efficient: bool = False, swap: bool = False) -> Dict[str, Any]:
+def search(cfg: Config, item_id: str, efficient: bool = False, swap: bool = False,
+           manual: bool = False) -> Dict[str, Any]:
     language_token = _LANGUAGE_CONTEXT.set(None)
     try:
-        return _search_with_diagnostics(cfg, item_id, efficient, swap)
+        return _search_with_diagnostics(cfg, item_id, efficient, swap, manual=manual)
     finally:
         _LANGUAGE_CONTEXT.reset(language_token)
 
 
-def _search_with_diagnostics(cfg: Config, item_id: str, efficient: bool = False, swap: bool = False) -> Dict[str, Any]:
+def _search_with_diagnostics(cfg: Config, item_id: str, efficient: bool = False, swap: bool = False,
+                             manual: bool = False) -> Dict[str, Any]:
     diag = {
         "groups": [], "fallback": [],
         "service": "Sonarr" if str(item_id).startswith("season-") else "Radarr",
     }
     token = _DIAG.set(diag)
     try:
-        return _search(cfg, item_id, efficient, swap, diag)
+        return _search(cfg, item_id, efficient, swap, diag, manual=manual)
     finally:
         _DIAG.reset(token)
 
 
-def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict) -> Dict[str, Any]:
+def _manual_release_extras(diag: Dict, current: int, current_res: int, efficient: bool,
+                           hdr: bool, swap: bool, runtime_min: int,
+                           seen_guids: set, limit: int = 15, item_id: str = "") -> List[Dict]:
+    extras: List[Dict] = []
+    is_season = str(item_id).startswith("season-")
+
+    def _add(row: Dict, warn: str) -> None:
+        guid = str(row.get("guid") or "")
+        if not guid or guid in seen_guids or row.get("indexer_id") is None:
+            return
+        item = dict(row)
+        item["warning"] = warn
+        item["recommended"] = False
+        if is_season:
+            item["full_season"] = True
+        extras.append(item)
+        seen_guids.add(guid)
+
+    for fb in _rank(list(diag.get("fallback") or []), runtime_min):
+        if int(fb.get("bytes") or 0) <= 0 or (current and int(fb.get("bytes") or 0) >= current):
+            continue
+        warn = _auto_swap_problem(fb, runtime_min=runtime_min, efficient=efficient, swap=swap)
+        if not warn or warn == "No HEVC or AV1 release at the same resolution":
+            warn = "Non-HEVC copy"
+        _add(fb, warn)
+
+    for raw_list, file_bytes, res_rank in diag.get("groups") or []:
+        base_bytes = int((current or file_bytes or 0) if is_season else (file_bytes or current or 0))
+        base_res = int(res_rank or current_res or 0)
+        if len(extras) >= limit:
+            break
+        for rel in raw_list or []:
+            if not isinstance(rel, dict):
+                continue
+            if is_season and not _is_season_pack(rel):
+                continue
+            size = int(rel.get("size") or 0)
+            if size <= 0 or (base_bytes and size >= base_bytes):
+                continue
+            if _blocking_rejections(rel) or _junk_release(rel):
+                continue
+            guid = str(rel.get("guid") or "")
+            if not guid or guid in seen_guids or rel.get("indexerId") is None:
+                continue
+            quality = ((rel.get("quality") or {}).get("quality")) or {}
+            rel_res = _swap_resolution_rank(
+                quality.get("resolution") or rel.get("qualityName") or rel.get("title"))
+            codec_text = " ".join([str(rel.get("videoCodec") or ""), str(rel.get("title") or "")]).lower()
+            codec = model.codec_family(rel.get("videoCodec") or rel.get("title"))
+            if re.search(r"(?:^|[^a-z0-9])av1(?:[^a-z0-9]|$)", codec_text):
+                codec = "AV1"
+            elif re.search(r"(?:x265|h[ ._-]?265|hevc)", codec_text):
+                codec = "HEVC"
+            elif re.search(r"(?:x264|h[ ._-]?264|avc)", codec_text):
+                codec = "H.264"
+            row = {
+                "guid": guid,
+                "indexer_id": rel.get("indexerId"),
+                "indexer": rel.get("indexer") or "",
+                "title": rel.get("title") or "",
+                "bytes": size,
+                "saved_bytes": max(0, base_bytes - size),
+                "codec": codec if codec != "Other" else (rel.get("videoCodec") or ""),
+                "resolution": model.resolution_label(quality.get("resolution")) or "",
+                "seeders": int(rel.get("seeders") or 0),
+                "quality": quality.get("name") or "",
+                "custom_format_score": int(rel.get("customFormatScore") or 0),
+            }
+            if is_season:
+                row["full_season"] = True
+            reasons: List[str] = []
+            if efficient and not swap and not _codec_ok(rel, True):
+                reasons.append("Non-HEVC copy")
+            if base_res and rel_res and rel_res != base_res:
+                reasons.append("Different resolution")
+            if hdr and not _release_hdr(rel):
+                reasons.append("SDR (original is HDR)")
+            if _release_language_problem(rel):
+                reasons.append("Language mismatch")
+            prob = _auto_swap_problem(row, runtime_min=runtime_min, efficient=efficient, swap=swap)
+            if prob and prob not in reasons and prob != "No HEVC or AV1 release at the same resolution":
+                reasons.append(prob.replace("Only ", "").replace(" available", ""))
+            if base_bytes and size > base_bytes * (1.0 - MIN_SAVE_RATIO):
+                reasons.append("Modest saving")
+            _add(row, reasons[0] if reasons else "Skipped by auto-swap")
+            if len(extras) >= limit:
+                break
+    return extras
+
+
+def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict,
+            manual: bool = False) -> Dict[str, Any]:
     entry = _entry(item_id)
     if str(item_id).startswith("plex-"):
         return {
@@ -323,9 +416,12 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict) 
         releases = _fixture_releases(
             current, efficient, target, expected, swap, hdr,
             (basis or {}).get("resolution") or "")
+        for rel in releases:
+            rel.setdefault("warning", "")
         payload = {
             "id": item_id, "title": entry.get("title"), "releases": releases,
             "plex_only": False, "current_bytes": current, "target_save": target,
+            "current_quality": str(entry.get("quality") or ""),
         }
         if swap and not releases:
             payload["message"] = "No smaller release found"
@@ -346,18 +442,34 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict) 
             raise ReplaceError(service + " search timed out. Try again.", 504) from None
         raise ReplaceError(service + " search failed: " + str(exc), 502) from None
     runtime_min = int(entry.get("_runtime_min") or 0)
+    ranked = _rank(found, runtime_min)[:12]
+    for rel in ranked:
+        rel["warning"] = _auto_swap_problem(rel, runtime_min=runtime_min, efficient=efficient, swap=swap)
     payload = {
         "id": item_id,
         "title": entry.get("title"),
-        "releases": _rank(found, runtime_min)[:12],
+        "releases": ranked,
         "plex_only": False,
         "current_bytes": current,
         "target_save": target,
         "runtime_min": runtime_min,
+        "current_quality": str(entry.get("quality") or ""),
     }
     if not payload["releases"] and efficient and not swap and str(item_id).startswith("movie-") and diag["fallback"]:
-        payload["releases"] = _rank(diag["fallback"], runtime_min)[:12]
+        fbs = _rank(diag["fallback"], runtime_min)[:12]
+        for rel in fbs:
+            rel["warning"] = _auto_swap_problem(rel, runtime_min=runtime_min, efficient=efficient, swap=swap) or "Non-HEVC copy"
+        payload["releases"] = fbs
         payload["message"] = "No HEVC or AV1 release at the same resolution. A smaller copy in another format is available."
+    if manual and len(payload["releases"]) < 15:
+        seen = {str(r.get("guid") or "") for r in payload["releases"] if r.get("guid")}
+        extras = _manual_release_extras(
+            diag, current, current_res, efficient, hdr, swap, runtime_min, seen,
+            limit=max(0, 15 - len(payload["releases"])), item_id=item_id)
+        if extras:
+            payload["releases"] = (payload["releases"] + extras)[:15]
+            if not payload.get("message") and not ranked:
+                payload["message"] = "No release passed automatic quality checks. Review warnings before grabbing manually."
     if not payload["releases"]:
         payload["message"] = _no_release_reason(diag, efficient, swap)
         if not any(raw for raw, _c, _r in diag["groups"]) and str(item_id).startswith("movie-"):
@@ -1033,10 +1145,13 @@ def _record_service(job: Dict[str, Any], service: str, status: str, detail: str,
 
 
 def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
-         episodes: Optional[List[Dict]] = None) -> Dict[str, Any]:
+         episodes: Optional[List[Dict]] = None,
+         release: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     entry = _entry(item_id)
     if str(item_id).startswith("plex-"):
         raise ReplaceError("Add this film to Radarr before replacing it.")
+    with _BG_LOCK:
+        _CANCELLED.discard(str(item_id))
     current = int(entry.get("bytes") or 0)
     now = int(time.time())
     job: Dict[str, Any] = {
@@ -1054,8 +1169,46 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
     if episodes:
         job["episode_ids"] = [int(r["episode_id"]) for r in episodes if r.get("episode_id") is not None]
         job["episode_file_ids"] = [int(r["episode_file_id"]) for r in episodes if r.get("episode_file_id") is not None]
+    if isinstance(release, dict) and release:
+        rel_title = str(release.get("title") or "").strip()
+        job["manual"] = True
+        job["background"] = True
+        job["dismissed"] = False
+        swap_mode = str(release.get("swap_mode") or "").strip().lower()
+        if swap_mode in ("older", "oversized"):
+            job["swap_mode"] = swap_mode
+            job["efficient"] = (swap_mode == "older")
+            job["swap"] = (swap_mode == "oversized")
+        if rel_title:
+            job["release_title"] = rel_title
+            grp = _release_group(rel_title)
+            if grp:
+                job["release_group"] = str(grp)
+        if release.get("bytes"):
+            job["release_bytes"] = int(release["bytes"])
+        if release.get("saved_bytes"):
+            job["saved_bytes"] = int(release["saved_bytes"])
+        for src_k, dst_k in (
+            ("quality", "release_quality"),
+            ("codec", "release_codec"),
+            ("resolution", "release_resolution"),
+            ("indexer", "release_indexer"),
+        ):
+            if release.get(src_k):
+                job[dst_k] = str(release[src_k])
+        if release.get("seeders") is not None:
+            job["release_seeders"] = int(release["seeders"] or 0)
+        if release.get("custom_format_score") is not None:
+            job["release_cf_score"] = int(release["custom_format_score"] or 0)
     previous = dict((store.replace_jobs() if store is not None else {}).get(item_id) or {})
-    if previous.get("background"):
+    if isinstance(release, dict) and release and "swap_mode" not in job:
+        if "efficient" in previous:
+            job["efficient"] = bool(previous["efficient"])
+        if "swap" in previous:
+            job["swap"] = bool(previous["swap"])
+        if previous.get("swap_mode"):
+            job["swap_mode"] = previous["swap_mode"]
+    if previous.get("background") and not isinstance(release, dict):
         for key in (
             "background", "swap", "efficient", "swap_mode", "notified", "started_at",
             "saved_bytes", "release_bytes", "release_title",
@@ -1157,13 +1310,16 @@ def _finish_swap(cfg: Config, store, item_id: str) -> None:
             return
 
 
+def _advance_lock(store, item_id: str) -> threading.RLock:
+    key = (str(getattr(store, "path", id(store))), str(item_id))
+    with _ADVANCE_GUARD:
+        return _ADVANCE_LOCKS.setdefault(key, threading.RLock())
+
+
 def _serialized_swap(fn):
     @functools.wraps(fn)
     def wrapped(cfg, store, item_id):
-        key = (str(getattr(store, "path", id(store))), str(item_id))
-        with _ADVANCE_GUARD:
-            lock = _ADVANCE_LOCKS.setdefault(key, threading.RLock())
-        with lock:
+        with _advance_lock(store, item_id):
             result = fn(cfg, store, item_id)
             _correct_missing_movie_message(cfg, store, item_id)
             return result
@@ -1194,7 +1350,7 @@ def advance_swap(cfg: Config, store, item_id: str) -> bool:
 def _advance_swap_locked(cfg: Config, store, item_id: str) -> bool:
     jobs = store.replace_jobs() if store is not None else {}
     job = dict(jobs.get(item_id) or {})
-    if swap_done(job) or job.get("state") in ("grabbed", "failed", "no_release"):
+    if swap_done(job) or job.get("state") in ("grabbed", "failed", "no_release", "cancelled"):
         return True
     if library.source_of(cfg) != "live":
         job["state"] = "grabbed"
@@ -1959,6 +2115,12 @@ def add_to_radarr(cfg: Config, item_id: str) -> Dict[str, Any]:
 _BG_LOCK = threading.Lock()
 _BG_QUEUE: List[str] = []
 _BG_RUNNING = {"on": False}
+_CANCELLED: set = set()
+
+
+def _is_cancelled(item_id: str) -> bool:
+    with _BG_LOCK:
+        return str(item_id) in _CANCELLED
 _BG_ACTIVE = ("queued", "searching", "swapping")
 FIXTURE_SEARCH_SECONDS = 2.5
 BACKGROUND_SEARCH_SECONDS = 15 * 60
@@ -2115,6 +2277,7 @@ def _start_background(cfg: Config, store, ids: List[str], swap: bool = False,
         accepted.append(item_id)
     with _BG_LOCK:
         for item_id in accepted:
+            _CANCELLED.discard(item_id)
             if item_id not in _BG_QUEUE:
                 _BG_QUEUE.append(item_id)
         if accepted and not _BG_RUNNING["on"]:
@@ -2162,8 +2325,10 @@ def _bg_worker(cfg: Config, store) -> None:
         except Exception:
             log.exception("Background swap failed for %s", item_id)
             try:
+                if _is_cancelled(item_id):
+                    continue
                 current = store.replace_jobs().get(item_id) or {}
-                if current.get("state") in ("downloading", "grabbed"):
+                if current.get("state") in ("downloading", "grabbed", "cancelled"):
                     continue
                 _save_bg(store, item_id, state="failed",
                          message="The swap failed. The current file was left in place.")
@@ -2173,6 +2338,8 @@ def _bg_worker(cfg: Config, store) -> None:
 
 
 def _bg_one(cfg: Config, store, item_id: str) -> None:
+    if _is_cancelled(item_id):
+        return
     job = dict((store.replace_jobs() or {}).get(item_id) or {})
     if not job.get("background") or job.get("state") not in ("queued", "searching"):
         return
@@ -2181,6 +2348,8 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
     efficient = bool(job.get("efficient"))
 
     def fail(message: str) -> None:
+        if _is_cancelled(item_id):
+            return
         fail_ts = int(time.time())
         cur_job = dict((store.replace_jobs() or {}).get(item_id) or {})
         svcs = dict(cur_job.get("services") or {}) if isinstance(cur_job.get("services"), dict) else {}
@@ -2229,10 +2398,14 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
         _save_bg(store, item_id, retry_previous=None)
     if library.source_of(cfg) != "live":
         time.sleep(FIXTURE_SEARCH_SECONDS)
+    if _is_cancelled(item_id):
+        return
     deadline = time.monotonic() + BACKGROUND_SEARCH_SECONDS
     token = _SEARCH_DEADLINE.set(deadline)
     try:
         found = search(cfg, item_id, efficient=efficient, swap=swap)
+        if _is_cancelled(item_id):
+            return
         if time.monotonic() > deadline:
             raise ReplaceError("The search took too long and was stopped. The current file was kept.", 504)
     except ReplaceError as exc:
@@ -2240,6 +2413,8 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
         return
     finally:
         _SEARCH_DEADLINE.reset(token)
+    if _is_cancelled(item_id):
+        return
     all_releases = list(found.get("releases") or [])
     current_bytes = int(found.get("current_bytes") or 0)
     runtime_min = int(found.get("runtime_min") or 0)
@@ -2316,6 +2491,8 @@ def _bg_one(cfg: Config, store, item_id: str) -> None:
              release_cf_score=int(best.get("custom_format_score") or 0))
     if library.source_of(cfg) != "live" and FIXTURE_SEARCH_SECONDS:
         time.sleep(min(1.0, FIXTURE_SEARCH_SECONDS))
+    if _is_cancelled(item_id):
+        return
     try:
         grab(cfg, store, item_id, str(best.get("guid") or ""), int(best.get("indexer_id") or 0),
              episodes=best.get("episodes") if isinstance(best.get("episodes"), list) else None)
@@ -2555,6 +2732,133 @@ def no_good_swap(item: Dict, jobs: Dict[str, Dict]) -> Optional[Dict]:
     if current and size and abs(size - current) > max(current * 0.02, 1024 * 1024):
         return None
     return job
+
+
+def attempted_swap(item: Dict, jobs: Dict[str, Dict]) -> Optional[Dict]:
+    """Return failed/no_release swap jobs when the file on disk hasn't changed meaningfully."""
+    job = jobs.get(str(item.get("id") or "")) or {}
+    if swap_done(job):
+        return None
+    if job.get("state") not in ("failed", "no_release"):
+        return None
+    current = int(job.get("current_bytes") or 0)
+    size = int(item.get("bytes") or 0)
+    if current and size and abs(size - current) > max(current * 0.02, 1024 * 1024):
+        return None
+    return job
+
+
+def cancel_swap(cfg: Config, store, item_id: str) -> Dict[str, Any]:
+    """Cancel a queued, searching, or downloading swap safely without touching library files."""
+    item_id = str(item_id or "").strip()
+    if store is None or not item_id:
+        raise ReplaceError("Swap cannot be cancelled right now.", 400)
+    with _BG_LOCK:
+        while item_id in _BG_QUEUE:
+            _BG_QUEUE.remove(item_id)
+    with _advance_lock(store, item_id):
+        job = dict((store.replace_jobs() or {}).get(item_id) or {})
+        if not job:
+            raise ReplaceError("This swap was not found.", 404)
+        if swap_done(job):
+            raise ReplaceError("This swap is already finished.", 409)
+        st = str(job.get("state") or "")
+        if st in ("importing", "grabbing") or job.get("import_pending"):
+            raise ReplaceError("This swap is already importing and cannot be cancelled safely.", 409)
+        now = int(time.time())
+        media_svc = _media_service_name(item_id)
+        if st in ("queued", "searching", "swapping"):
+            with _BG_LOCK:
+                _CANCELLED.add(item_id)
+            job.update({
+                "state": "cancelled",
+                "finished_at": now,
+                "updated": now,
+                "notified": True,
+                "message": "Cancelled before grabbing. The original file was kept.",
+            })
+            _record_service(job, media_svc, "unchanged", "Cancelled before grabbing", now)
+            _record_service(job, "plex", "unchanged", "Library file untouched", now)
+            _record_service(job, "headroom", "updated", "Cancelled by user", now)
+            store.save_replace_job(item_id, job)
+            return {"ok": True, "state": "cancelled", "message": job["message"]}
+        if st in ("downloading", "pending", "waiting"):
+            removed_count = 0
+            if library.source_of(cfg) == "live":
+                from . import stalls
+                rows = _queue_rows(cfg, item_id)
+                if item_id.startswith("movie-"):
+                    matched = stalls._movie_rows(job, rows) or [r for r in rows if _match_queue_download(r, job)]
+                else:
+                    matched = [r for r in rows if _match_queue_download(r, job)]
+                for q in matched:
+                    if str(q.get("trackedDownloadState") or "").lower() in ("importing", "imported"):
+                        raise ReplaceError("Download is already importing and cannot be cancelled safely.", 409)
+                # Guard against deleting anything pointing inside the media library folder.
+                lib_folder = ""
+                try:
+                    if item_id.startswith("movie-"):
+                        movie = Radarr(cfg.radarr_url, cfg.radarr_api_key).movie(int(item_id.split("-", 1)[1]))
+                        lib_folder = str(movie.get("path") or "")
+                    elif item_id.startswith("season-"):
+                        series = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key).series_one(int(item_id.split("-")[1]))
+                        lib_folder = str(series.get("path") or "")
+                except ServiceError:
+                    lib_folder = ""
+                if lib_folder:
+                    for q in matched:
+                        out_dir = _output_folder(q)
+                        if out_dir and stalls._inside(out_dir, lib_folder):
+                            raise ReplaceError("Download points inside the library folder; refusing to remove it.", 409)
+                client = stalls.client_for(cfg, item_id)
+                seen_keys: set = set()
+                for q in matched:
+                    qid = q.get("id")
+                    if qid is None:
+                        continue
+                    did = str(q.get("downloadId") or "").strip().lower()
+                    dedup_key = did or ("queue-%s" % qid)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    try:
+                        client.delete("/api/v3/queue/%d" % int(qid), {
+                            "removeFromClient": "true",
+                            "blocklist": "false",
+                            "skipRedownload": "true",
+                        })
+                        removed_count += 1
+                    except ServiceError as exc:
+                        raise ReplaceError("Could not remove download from queue: %s" % exc, 502) from None
+            with _BG_LOCK:
+                _CANCELLED.add(item_id)
+            job.pop("stall_pending", None)
+            job.pop("download_status", None)
+            msg = (
+                "Cancelled — download removed and original file kept."
+                if removed_count
+                else "Cancelled. The original file was kept."
+            )
+            job.update({
+                "state": "cancelled",
+                "finished_at": now,
+                "updated": now,
+                "notified": True,
+                "message": msg,
+            })
+            _record_service(
+                job, media_svc,
+                "updated" if removed_count else "unchanged",
+                "Removed download from queue" if removed_count else "No matching queue item remained",
+                now,
+            )
+            if getattr(cfg, "tr_enabled", False) and removed_count:
+                _record_service(job, "transmission", "updated", "Removed download from client", now)
+            _record_service(job, "plex", "unchanged", "Library file untouched", now)
+            _record_service(job, "headroom", "updated", "Cancelled by user", now)
+            store.save_replace_job(item_id, job)
+            return {"ok": True, "state": "cancelled", "message": msg}
+        raise ReplaceError("This swap is no longer active.", 409)
 
 
 def status(cfg: Config, store) -> Dict[str, Any]:

@@ -990,6 +990,21 @@ class Store:
             self._save_setting_unlocked(db, "fixes_ignored", current)
             return current
 
+    def swap_ignored(self) -> Dict[str, Dict]:
+        raw = self.setting("swaps_ignored", {})
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def set_swap_ignored(self, item_id: str, item: Optional[Dict]) -> Dict[str, Dict]:
+        with self._lock, self._connect() as db:
+            raw = self._setting_unlocked(db, "swaps_ignored", {})
+            current = dict(raw) if isinstance(raw, dict) else {}
+            if item is None:
+                current.pop(str(item_id), None)
+            else:
+                current[str(item_id)] = dict(item)
+            self._save_setting_unlocked(db, "swaps_ignored", current)
+            return current
+
     def fix_lookup_cache(self) -> Dict[str, Dict]:
         raw = self.setting("fixes_lookup_cache", {})
         return dict(raw) if isinstance(raw, dict) else {}

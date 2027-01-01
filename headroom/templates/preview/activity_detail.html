@@ -135,9 +135,19 @@
     </div>
     {% endif %}
 
-    {% if detail.actions.can_retry or detail.actions.can_add or detail.links %}
+    {% if detail.actions.can_retry or detail.actions.can_add or detail.actions.can_cancel or detail.links %}
     <div class="act-actions">
-      {% if detail.actions.can_retry %}
+      {% if detail.actions.can_cancel %}
+      <button type="button" class="btn btn-quiet"
+              data-activity-cancel
+              data-cancel-url="{{ url_for('preview.api_activity_cancel') }}"
+              data-cancel-kind="swap"
+              data-cancel-id="{{ detail.id }}"
+              data-cancel-title="{{ detail.title }}"
+              {% if detail.actions.cancel_confirm %}data-cancel-confirm="{{ detail.actions.cancel_confirm }}"{% endif %}>
+        Cancel swap
+      </button>
+      {% elif detail.actions.can_retry %}
       <button type="button" class="btn btn-primary" data-replace data-detail-retry
               data-id="{{ detail.id }}"
               data-swap-one="{{ '1' if detail.actions.swap_flag else '0' }}"

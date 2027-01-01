@@ -2889,7 +2889,7 @@
       if (state === "queued") queued++;
       swapRowsFor(id).forEach(function (row) {
         var dismissed = (!!job.dismissed && (state === "failed" || state === "no_release"))
-          || (row.classList.contains("checked-swap-item") && state === "no_release");
+          || ((row.classList.contains("checked-swap-item") || row.classList.contains("attempted-swap-item")) && (state === "no_release" || state === "failed"));
         if (dismissed) {
           var oldMark = row.querySelector("[data-replace-pending]");
           if (oldMark) {
@@ -3107,6 +3107,7 @@
     list.textContent = "";
     items.forEach(function (item) {
       var li = document.createElement("li");
+      li.className = "activity-row-wrap";
       var a = document.createElement("a");
       a.className = "row activity-row";
       a.href = item.href || "#";
@@ -3153,7 +3154,20 @@
         val.textContent = "~" + compactSwapSize(item.saving_bytes);
         a.appendChild(val);
       }
+      a.appendChild(icon("chevron", "row-chevron"));
       li.appendChild(a);
+      if (item.cancellable) {
+        var cBtn = document.createElement("button");
+        cBtn.type = "button";
+        cBtn.className = "btn btn-quiet btn-small activity-cancel-btn";
+        cBtn.setAttribute("data-activity-cancel", "");
+        cBtn.setAttribute("data-cancel-kind", item.kind || "");
+        cBtn.setAttribute("data-cancel-id", item.id || "");
+        cBtn.setAttribute("data-cancel-title", item.title || "");
+        if (item.cancel_confirm) cBtn.setAttribute("data-cancel-confirm", item.cancel_confirm);
+        cBtn.textContent = "Cancel";
+        li.appendChild(cBtn);
+      }
       list.appendChild(li);
     });
   }
@@ -3333,11 +3347,308 @@
     timer = setTimeout(pollDetail, 4000);
   }
 
+  function initActivityCancel() {
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-activity-cancel]");
+      if (!btn) return;
+      ev.preventDefault();
+      if (btn.disabled) return;
+      var kind = btn.getAttribute("data-cancel-kind") || "";
+      var id = btn.getAttribute("data-cancel-id") || "";
+      var title = btn.getAttribute("data-cancel-title") || "this task";
+      var confirmMsg = btn.getAttribute("data-cancel-confirm") || "";
+      if (confirmMsg && !window.confirm(confirmMsg)) return;
+      var rootEl = $("[data-activity-root]");
+      var url = btn.getAttribute("data-cancel-url")
+        || (rootEl && rootEl.getAttribute("data-cancel-url"))
+        || ((document.body.getAttribute("data-sw-scope") || "/").replace(/\/$/, "") + "/api/activity/cancel");
+      setButtonBusy(btn, true, "Cancelling…");
+      postJson(url, { kind: kind, id: id }).then(function (data) {
+        if (data && data.error) {
+          setButtonBusy(btn, false);
+          showToast(data.error);
+          return;
+        }
+        showToast((data && data.message) || ("Cancelled " + title));
+        if ($("[data-activity-detail-root]")) {
+          setTimeout(function () { window.location.reload(); }, 450);
+          return;
+        }
+        if (data && data.activity) applyActivitySnapshot(data.activity);
+        if (kind === "swap") {
+          setTimeout(function () { pollActivity(); }, 300);
+        }
+      }).catch(function (err) {
+        setButtonBusy(btn, false);
+        showToast((err && err.message) || "Couldn’t cancel that task.");
+      });
+    });
+  }
+
+  function initSwapSubtabs() {
+    var tabs = $("[data-swap-tabs]");
+    if (!tabs) return;
+    function activate(key) {
+      $$("[data-swap-tab]", tabs).forEach(function (btn) {
+        var on = btn.getAttribute("data-swap-tab") === key;
+        btn.classList.toggle("is-active", on);
+        btn.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      $$("[data-swap-panel]").forEach(function (panel) {
+        panel.hidden = panel.getAttribute("data-swap-panel") !== key;
+      });
+      var dock = $("[data-swap-dock]");
+      if (dock) {
+        dock.hidden = key !== "active" || !$$("input[data-swap]:checked").length;
+      }
+      syncDockSpace();
+    }
+    tabs.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-swap-tab]");
+      if (!btn) return;
+      activate(btn.getAttribute("data-swap-tab") || "active");
+    });
+  }
+
+  function initSwapIgnore() {
+    var config = $("[data-replace-config]");
+    if (!config) return;
+    var ignoreUrl = config.getAttribute("data-ignore") || "";
+    var addUrl = config.getAttribute("data-add") || "";
+    document.addEventListener("click", function (ev) {
+      var addBtn = ev.target.closest("[data-swap-add-radarr]");
+      if (addBtn && addUrl) {
+        ev.preventDefault();
+        if (!canDelete()) {
+          showToast(document.body.getAttribute("data-delete-tip") || "Deletion is off until an admin password is set.");
+          return;
+        }
+        var addId = addBtn.getAttribute("data-id") || "";
+        setButtonBusy(addBtn, true, "Adding…");
+        postJson(addUrl, { id: addId }).then(function (res) {
+          if (res && res.error) { setButtonBusy(addBtn, false); showToast(res.error); return; }
+          showToast((res && res.message) || "Added to Radarr.");
+          setTimeout(function () { window.location.reload(); }, 450);
+        }).catch(function (err) {
+          setButtonBusy(addBtn, false);
+          showToast((err && err.message) || "Couldn’t add to Radarr.");
+        });
+        return;
+      }
+      var igBtn = ev.target.closest("[data-swap-ignore]");
+      if (igBtn && ignoreUrl) {
+        ev.preventDefault();
+        var payload = {
+          id: igBtn.getAttribute("data-id") || "",
+          ignore: true,
+          title: igBtn.getAttribute("data-title") || "",
+          subtitle: igBtn.getAttribute("data-subtitle") || "",
+          kind: igBtn.getAttribute("data-kind") || "movie",
+          bytes: Number(igBtn.getAttribute("data-bytes") || 0),
+          quality: igBtn.getAttribute("data-quality") || "",
+          reason: igBtn.getAttribute("data-reason") || "Ignored",
+        };
+        setButtonBusy(igBtn, true, "Ignoring…");
+        postJson(ignoreUrl, payload).then(function (res) {
+          if (res && res.error) { setButtonBusy(igBtn, false); showToast(res.error); return; }
+          showToast("Ignored " + (payload.title || "title"));
+          setTimeout(function () { window.location.reload(); }, 250);
+        }).catch(function (err) {
+          setButtonBusy(igBtn, false);
+          showToast((err && err.message) || "Couldn’t ignore title.");
+        });
+        return;
+      }
+      var unBtn = ev.target.closest("[data-swap-unignore]");
+      if (unBtn && ignoreUrl) {
+        ev.preventDefault();
+        var uid = unBtn.getAttribute("data-id") || "";
+        setButtonBusy(unBtn, true, "Restoring…");
+        postJson(ignoreUrl, { id: uid, ignore: false }).then(function (res) {
+          if (res && res.error) { setButtonBusy(unBtn, false); showToast(res.error); return; }
+          showToast("Title restored to swap list.");
+          setTimeout(function () { window.location.reload(); }, 250);
+        }).catch(function (err) {
+          setButtonBusy(unBtn, false);
+          showToast((err && err.message) || "Couldn’t restore title.");
+        });
+      }
+    });
+  }
+
+  function initManualSwapSheet() {
+    var dialog = $("[data-manual-swap-dialog]");
+    var config = $("[data-replace-config]");
+    if (!dialog || !config) return;
+    var titleEl = $("[data-manual-swap-title]", dialog);
+    var subEl = $("[data-manual-swap-sub]", dialog);
+    var bodyEl = $("[data-manual-swap-body]", dialog);
+    var statusEl = $("[data-manual-swap-status]", dialog);
+    var closeBtn = $("[data-manual-swap-close]", dialog);
+    var searchUrl = config.getAttribute("data-search") || "";
+    var grabUrl = config.getAttribute("data-grab") || "";
+    var seq = 0;
+
+    if (closeBtn) closeBtn.addEventListener("click", function () { dialog.close(); });
+    dialog.addEventListener("click", function (ev) {
+      if (ev.target === dialog) dialog.close();
+    });
+
+    function showStatus(text) {
+      if (!statusEl) return;
+      if (!text) { statusEl.hidden = true; statusEl.textContent = ""; return; }
+      statusEl.textContent = text;
+      statusEl.hidden = false;
+    }
+
+    function openFor(btn) {
+      var mySeq = ++seq;
+      var id = btn.getAttribute("data-id") || "";
+      var title = btn.getAttribute("data-title") || id;
+      var bytes = Number(btn.getAttribute("data-bytes") || 0);
+      var quality = btn.getAttribute("data-quality") || "";
+      var efficient = btn.getAttribute("data-efficient") === "1";
+      var swapOne = btn.getAttribute("data-swap-one") === "1";
+      var links = [];
+      try { links = JSON.parse(btn.getAttribute("data-links-json") || "[]") || []; } catch (e) { links = []; }
+
+      if (titleEl) titleEl.textContent = "Manual swap · " + title;
+      if (subEl) subEl.textContent = [bytes ? fmtSize(bytes) : "", quality].filter(Boolean).join(" · ");
+      showStatus("");
+      bodyEl.textContent = "";
+      var loading = el("div", "manual-swap-loading");
+      loading.appendChild(el("span", "spinner"));
+      loading.appendChild(document.createTextNode("Searching indexers for releases…"));
+      bodyEl.appendChild(loading);
+      if (typeof dialog.showModal === "function") dialog.showModal(); else dialog.setAttribute("open", "");
+
+      var qs = "id=" + encodeURIComponent(id) + "&efficient=" + (efficient ? "1" : "0") + "&swap=" + (swapOne ? "1" : "0") + "&manual=1";
+      fetch(searchUrl + (searchUrl.indexOf("?") >= 0 ? "&" : "?") + qs, { credentials: "same-origin", cache: "no-store" })
+        .then(function (resp) {
+          return resp.json().catch(function () { return {}; }).then(function (data) {
+            if (!resp.ok) throw new Error(data.error || ("Search failed (HTTP " + resp.status + ")"));
+            return data;
+          });
+        })
+        .then(function (data) {
+          if (mySeq !== seq) return;
+          bodyEl.textContent = "";
+          var releases = Array.isArray(data.releases) ? data.releases : [];
+          if (data.message) {
+            bodyEl.appendChild(el("p", "manual-swap-note", data.message));
+          }
+          if (!releases.length) {
+            bodyEl.appendChild(el("p", "card-sub", "No smaller releases were returned right now. You can open this title directly in Radarr/Sonarr or ignore it."));
+            var actions = el("div", "manual-empty-actions");
+            links.forEach(function (lnk) {
+              if (!lnk || !lnk.url) return;
+              var a = document.createElement("a");
+              a.className = "btn btn-small";
+              a.href = lnk.url;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              a.textContent = lnk.label || "Open";
+              actions.appendChild(a);
+            });
+            var ig = el("button", "btn btn-quiet btn-small", "Ignore title");
+            ig.type = "button";
+            ig.addEventListener("click", function () {
+              dialog.close();
+              var rowBtn = document.querySelector('[data-swap-ignore][data-id="' + CSS.escape(id) + '"]');
+              if (rowBtn) rowBtn.click();
+            });
+            actions.appendChild(ig);
+            bodyEl.appendChild(actions);
+            return;
+          }
+          var list = el("div", "manual-release-list");
+          releases.forEach(function (rel) {
+            var card = el("div", "manual-release-card");
+            var info = el("div", "manual-release-info");
+            var rTitle = el("div", "manual-release-title");
+            rTitle.innerHTML = breakableName(rel.title || "Release");
+            info.appendChild(rTitle);
+
+            var meta = el("div", "manual-release-meta");
+            if (rel.bytes) meta.appendChild(el("span", "act-spec-pill", fmtSize(rel.bytes)));
+            if (rel.saved_bytes > 0) meta.appendChild(el("span", "manual-release-save", "Save " + fmtSize(rel.saved_bytes)));
+            [rel.resolution, rel.codec, rel.quality, rel.indexer].forEach(function (tok) {
+              if (tok) meta.appendChild(el("span", "act-spec-pill", String(tok)));
+            });
+            if (typeof rel.seeders === "number") meta.appendChild(el("span", "act-spec-pill", rel.seeders + " seed"));
+            info.appendChild(meta);
+
+            if (rel.warning) {
+              info.appendChild(el("span", "manual-warn-pill", String(rel.warning)));
+            }
+
+            var grabBtn = el("button", "btn btn-small " + (rel.warning ? "" : "btn-primary"), "Grab");
+            grabBtn.type = "button";
+            // Keep raw guid purely in JS closure memory — never put it in the DOM.
+            grabBtn.addEventListener("click", function () {
+              if (!canDelete()) {
+                showStatus(document.body.getAttribute("data-delete-tip") || "Deletion is off until an admin password is set.");
+                return;
+              }
+              setButtonBusy(grabBtn, true, "Grabbing…");
+              showStatus("");
+              postJson(grabUrl, {
+                id: id,
+                guid: String(rel.guid || ""),
+                indexer_id: Number(rel.indexer_id || 0),
+                episodes: Array.isArray(rel.episodes) ? rel.episodes : null,
+                release: {
+                  title: String(rel.title || ""),
+                  bytes: Number(rel.bytes || 0),
+                  saved_bytes: Number(rel.saved_bytes || 0),
+                  quality: String(rel.quality || ""),
+                  codec: String(rel.codec || ""),
+                  resolution: String(rel.resolution || ""),
+                  indexer: String(rel.indexer || ""),
+                  seeders: Number(rel.seeders || 0),
+                  custom_format_score: Number(rel.custom_format_score || 0),
+                  swap_mode: swapOne ? "oversized" : "older",
+                }
+              }).then(function (res) {
+                if (res && res.error) { setButtonBusy(grabBtn, false); showStatus(res.error); return; }
+                dialog.close();
+                showToast((res && res.message) || ("Grabbed release for " + title));
+                pollSwapJobs();
+              }).catch(function (err) {
+                setButtonBusy(grabBtn, false);
+                showStatus((err && err.message) || "Couldn’t grab this release.");
+              });
+            });
+            card.appendChild(info);
+            card.appendChild(grabBtn);
+            list.appendChild(card);
+          });
+          bodyEl.appendChild(list);
+        })
+        .catch(function (err) {
+          if (mySeq !== seq) return;
+          bodyEl.textContent = "";
+          bodyEl.appendChild(el("p", "manual-swap-note", (err && err.message) || "Search failed."));
+        });
+    }
+
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target.closest("[data-manual-swap]");
+      if (!btn) return;
+      ev.preventDefault();
+      openFor(btn);
+    });
+  }
+
   initShell();
   pollSwapJobs();
   initActivityPolling();
   initActivityLogFilter();
   initActivityDetail();
+  initActivityCancel();
+  initSwapSubtabs();
+  initSwapIgnore();
+  initManualSwapSheet();
   initTheme();
   initRefresh();
   initReplace();

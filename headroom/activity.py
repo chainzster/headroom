@@ -110,6 +110,8 @@ def _short_reason(job: Dict[str, Any], outcome: str) -> str:
         return raw
     if outcome == "skipped":
         return "No smaller equivalent-quality release found"
+    if outcome == "cancelled":
+        return "Cancelled — original file kept"
     return "Swap failed — original file kept"
 
 
@@ -262,6 +264,7 @@ def _empty_snapshot() -> Dict[str, Any]:
             "deleted_count": 0,
             "failed_swap_count": 0,
             "skipped_swap_count": 0,
+            "cancelled_swap_count": 0,
             "not_swapped_count": 0,
             "history_count": 0,
             "fixed_count": 0,
@@ -324,20 +327,23 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
         else:
             detail = "Running library fixes…"
         pct = int(round(done * 100.0 / total)) if total > 0 else None
+        cancelling = bool(fix_job.get("cancelling"))
         in_progress.append({
             "kind": "fix",
             "id": "fixes-job",
             "title": "Library fixes",
-            "state": "Running",
+            "state": "Stopping" if cancelling else "Running",
             "detail": detail,
             "progress_pct": pct,
             "saving_bytes": 0,
             "current_bytes": 0,
             "href_kind": "fixes",
+            "cancellable": not cancelling,
+            "cancel_confirm": "",
             "ts": now,
         })
 
-    # 2. Replace / swap jobs (active, completed, failed, and skipped — full log)
+    # 2. Replace / swap jobs (active, completed, failed, skipped, and cancelled — full log)
     raw_jobs = {}
     if store is not None:
         try:
@@ -352,6 +358,7 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
     swapped_count = 0
     failed_swap_count = 0
     skipped_swap_count = 0
+    cancelled_swap_count = 0
 
     for item_id, raw_job in raw_jobs.items():
         if not isinstance(raw_job, dict):
@@ -388,6 +395,11 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
             pct = _swap_progress(raw_job)
             detail = _swap_detail(raw_job, st, pct)
             saving = max(0, int(raw_job.get("saved_bytes") or 0))
+            cancellable = st in ("queued", "searching", "swapping", "downloading", "pending", "waiting") and not raw_job.get("import_pending")
+            cancel_confirm = (
+                "Cancel this download and remove it from the queue? Your original file will stay untouched."
+                if st in ("downloading", "pending", "waiting") else ""
+            )
             active_swaps.append((
                 _SWAP_SORT_RANK.get(st, 99),
                 str(raw_job.get("title") or item_key).lower(),
@@ -403,20 +415,24 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
                     "saving_bytes": saving,
                     "current_bytes": max(0, int(raw_job.get("current_bytes") or 0)),
                     "href_kind": "older" if raw_job.get("efficient") else "oversized",
+                    "cancellable": cancellable,
+                    "cancel_confirm": cancel_confirm,
                     "ts": int(raw_job.get("updated") or raw_job.get("updated_at") or raw_job.get("at") or raw_job.get("started_at") or 0),
                 },
             ))
             continue
-        if st in ("failed", "no_release"):
-            outcome = "skipped" if st == "no_release" else "failed"
-            status_label = "Skipped" if outcome == "skipped" else "Failed"
-            tone = "warn" if outcome == "skipped" else "error"
+        if st in ("failed", "no_release", "cancelled"):
+            if st == "no_release":
+                outcome, status_label, tone = "skipped", "Skipped", "warn"
+                skipped_swap_count += 1
+            elif st == "cancelled":
+                outcome, status_label, tone = "cancelled", "Cancelled", "muted"
+                cancelled_swap_count += 1
+            else:
+                outcome, status_label, tone = "failed", "Failed", "error"
+                failed_swap_count += 1
             ts = int(raw_job.get("finished_at") or raw_job.get("updated") or raw_job.get("updated_at") or raw_job.get("at") or 0)
             reason = _short_reason(raw_job, outcome)
-            if outcome == "skipped":
-                skipped_swap_count += 1
-            else:
-                failed_swap_count += 1
             history_swaps.append({
                 "kind": "swap",
                 "entry_kind": "swap",
@@ -434,7 +450,7 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
                 "dismissed": bool(raw_job.get("dismissed")),
                 "ts": ts,
             })
-            if not raw_job.get("dismissed"):
+            if st in ("failed", "no_release") and not raw_job.get("dismissed"):
                 swap_attention.append({
                     "kind": "swap",
                     "id": item_key,
@@ -462,6 +478,8 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
             "saving_bytes": 0,
             "current_bytes": 0,
             "href_kind": "overview",
+            "cancellable": False,
+            "cancel_confirm": "",
             "ts": now,
         })
 
@@ -477,6 +495,8 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
             "saving_bytes": 0,
             "current_bytes": 0,
             "href_kind": "storage",
+            "cancellable": True,
+            "cancel_confirm": "",
             "ts": now,
         })
 
@@ -597,7 +617,7 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
                         "ts": int(row.get("ts") or 0),
                     })
 
-    not_swapped_count = failed_swap_count + skipped_swap_count
+    not_swapped_count = failed_swap_count + skipped_swap_count + cancelled_swap_count
     snap = {
         "in_progress": in_progress,
         "in_progress_count": len(in_progress),
@@ -610,6 +630,7 @@ def snapshot(cfg, store, monitor=None, mode: str = "live", state: str = "ready")
             "deleted_count": deleted_count,
             "failed_swap_count": failed_swap_count,
             "skipped_swap_count": skipped_swap_count,
+            "cancelled_swap_count": cancelled_swap_count,
             "not_swapped_count": not_swapped_count,
             "history_count": len(reclaimed_recent),
             "fixed_count": len(fixed_seen),
@@ -774,6 +795,10 @@ def _explain_not_swapped(job: Dict[str, Any], outcome: str, media_svc_label: str
         title = "Search timed out"
         explanation = "The indexer search took longer than allowed and was stopped."
         next_step = "Try again in a moment when indexers are less busy."
+    elif outcome == "cancelled":
+        title = "Swap was cancelled"
+        explanation = raw_msg or "You cancelled this swap before the original file was replaced."
+        next_step = "Start the swap again whenever you're ready."
     elif outcome == "skipped":
         title = raw_msg or "No suitable swap found"
         explanation = "Headroom didn't grab a replacement so your original quality stayed intact."
@@ -823,6 +848,12 @@ def _swap_detail_payload(cfg, store, view, item_id: str, raw_job: Dict[str, Any]
         status_label = "Skipped"
         tone = "warn"
         headline = _short_reason(raw_job, "skipped")
+    elif st == "cancelled":
+        comp = raw_job
+        outcome = "cancelled"
+        status_label = "Cancelled"
+        tone = "muted"
+        headline = _short_reason(raw_job, "cancelled")
     else:
         comp = raw_job
         outcome = "in_progress"
@@ -895,7 +926,7 @@ def _swap_detail_payload(cfg, store, view, item_id: str, raw_job: Dict[str, Any]
 
     comparison = {
         "before": {
-            "label": "Current file (kept)" if outcome in ("failed", "skipped") else "Original file",
+            "label": "Current file (kept)" if outcome in ("failed", "skipped", "cancelled") else "Original file",
             "size_bytes": before_bytes,
             "name": orig_basename,
             "badges": before_badges,
@@ -905,7 +936,7 @@ def _swap_detail_payload(cfg, store, view, item_id: str, raw_job: Dict[str, Any]
             "size_bytes": new_bytes if outcome == "swapped" else rel_bytes,
             "release_name": release_name,
             "badges": after_badges,
-            "kept_original": outcome in ("failed", "skipped"),
+            "kept_original": outcome in ("failed", "skipped", "cancelled"),
         },
         "saved_bytes": saved_bytes if outcome == "swapped" else (max(0, int(raw_job.get("saved_bytes") or 0)) if outcome == "in_progress" else 0),
         "pct_smaller": pct_smaller,
@@ -1124,7 +1155,16 @@ def _swap_detail_payload(cfg, store, view, item_id: str, raw_job: Dict[str, Any]
     if raw_job.get("message"):
         technical.append({"label": "Status message", "value": _redact_urls(str(raw_job["message"])), "mono": False, "breakable": True})
 
-    why = _explain_not_swapped(raw_job, outcome, media_svc_label) if outcome in ("failed", "skipped") else None
+    why = _explain_not_swapped(raw_job, outcome, media_svc_label) if outcome in ("failed", "skipped", "cancelled") else None
+    can_cancel = (
+        outcome == "in_progress"
+        and st in ("queued", "searching", "swapping", "downloading", "pending", "waiting")
+        and not raw_job.get("import_pending")
+    )
+    cancel_confirm = (
+        "Cancel this download and remove it from the queue? Your original file will stay untouched."
+        if can_cancel and st in ("downloading", "pending", "waiting") else ""
+    )
 
     return {
         "entry_kind": "swap",
@@ -1147,8 +1187,10 @@ def _swap_detail_payload(cfg, store, view, item_id: str, raw_job: Dict[str, Any]
         "poster_key": v_info["poster_key"] if v_info else "",
         "links_src": v_info["links_src"] if v_info else {},
         "actions": {
-            "can_retry": outcome in ("failed", "skipped") and not raw_job.get("can_add"),
+            "can_retry": outcome in ("failed", "skipped", "cancelled") and not raw_job.get("can_add"),
             "can_add": bool(raw_job.get("can_add")),
+            "can_cancel": can_cancel,
+            "cancel_confirm": cancel_confirm,
             "swap_flag": swap_flag,
             "efficient_flag": efficient_flag,
         },

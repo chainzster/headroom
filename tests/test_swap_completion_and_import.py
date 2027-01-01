@@ -144,22 +144,27 @@ def test_completed_swaps_drop_out_of_older_format_and_oversized_pages(tmp_path, 
         save("movie-12", state="failed", new_bytes=0, message="Download failed")
         after = pages()
         for page in after.values():
-            assert candidate_ids(page) == ["movie-12", "movie-13"]
-        assert re.search(r"<span data-older-savings>\s*16\.0\s*GB\s*</span>", after["older"])
+            assert candidate_ids(page) == ["movie-13"]
+            attempted_panel = page.split('data-swap-panel="attempted"')[1].split('data-swap-panel="ignored"')[0]
+            assert "movie-12" in attempted_panel
+            assert "Download failed" in attempted_panel
+        assert re.search(r"<span data-older-savings>\s*8\.0\s*GB\s*</span>", after["older"])
 
         with client.application.test_request_context("/headroom/"):
             from headroom import preview
             context = preview._context("overview")
-        assert context["summary"]["oversized_count"] == 2
-        assert context["summary"]["oversized_bytes"] == 20 * G
-        assert context["look"]["h264"]["count"] == 2
-        assert context["look"]["h264"]["bytes"] == 40 * G
+        assert context["summary"]["oversized_count"] == 1
+        assert context["summary"]["oversized_bytes"] == 10 * G
+        assert context["look"]["h264"]["count"] == 1
+        assert context["look"]["h264"]["bytes"] == 20 * G
+        assert [r["id"] for r in context["oversized_attempted"]] == ["movie-12"]
+        assert [r["id"] for r in context["look"]["h264"]["attempted"]] == ["movie-12"]
 
         # A later, larger copy is eligible again.
         save("movie-11", current_bytes=10 * G, new_bytes=4 * G)
         again = pages()
         for page in again.values():
-            assert candidate_ids(page) == ["movie-11", "movie-12", "movie-13"]
+            assert candidate_ids(page) == ["movie-11", "movie-13"]
     finally:
         model.clear_runtime()
 

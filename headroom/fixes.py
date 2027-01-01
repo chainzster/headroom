@@ -430,18 +430,33 @@ def middle_path(path: str, keep: int = 16) -> str:
     return text[:keep] + "…" + text[-keep:]
 
 
+_JOB_CANCEL = threading.Event()
+
+
 def job_status() -> Dict[str, Any]:
     with _JOB_LOCK:
         return dict(_JOB)
+
+
+def cancel_job() -> Dict[str, Any]:
+    with _JOB_LOCK:
+        if not _JOB.get("running"):
+            return {"ok": False, "error": "No library fix job is running."}
+        _JOB_CANCEL.set()
+        _JOB["cancelling"] = True
+        return {"ok": True, "message": "Stopping after the current item…"}
 
 
 def start_job(cfg: Config, store, items: List[Dict[str, Any]], fixture: bool = False) -> Dict[str, Any]:
     with _JOB_LOCK:
         if _JOB.get("running"):
             raise RuntimeError("A fix is already running.")
+        _JOB_CANCEL.clear()
         _JOB.clear()
         _JOB.update({
             "running": True,
+            "cancelling": False,
+            "cancelled": False,
             "total": len(items),
             "done": 0,
             "current": "",
@@ -470,6 +485,10 @@ def _run_job(cfg, store, items, fixture):
             except Exception:
                 synced_at = 0
         for index, item in enumerate(items):
+            if _JOB_CANCEL.is_set():
+                with _JOB_LOCK:
+                    _JOB["cancelled"] = True
+                break
             with _JOB_LOCK:
                 _JOB["current"] = item.get("title") or item.get("id")
                 _JOB["current_id"] = str(item.get("id") or "")
@@ -501,10 +520,14 @@ def _run_job(cfg, store, items, fixture):
                 _JOB["done"] = index + 1
                 _JOB["results"] = list(results)
             if index + 1 < len(items):
-                time.sleep(0.4)
+                if _JOB_CANCEL.wait(0.4):
+                    with _JOB_LOCK:
+                        _JOB["cancelled"] = True
+                    break
     finally:
         with _JOB_LOCK:
             _JOB["running"] = False
+            _JOB["cancelling"] = False
             _JOB["current"] = ""
             _JOB["current_id"] = ""
     if not fixture and store is not None:

@@ -139,6 +139,10 @@ def _decorate_look(look, links, entries=None):
             look[key]["items"] = [_decorate_look_row(item) for item in (look[key].get("items") or [])]
             if look[key].get("checked"):
                 look[key]["checked"] = [_decorate_look_row(item) for item in (look[key].get("checked") or [])]
+            if look[key].get("attempted"):
+                look[key]["attempted"] = [_decorate_look_row(item) for item in (look[key].get("attempted") or [])]
+            if look[key].get("ignored"):
+                look[key]["ignored"] = [_decorate_look_row(item) for item in (look[key].get("ignored") or [])]
     if "duplicates" in look and isinstance(look["duplicates"], dict):
         dup_items = []
         for item in look["duplicates"].get("items") or []:
@@ -564,22 +568,52 @@ def _context(active):
     _prefix_entry_avatars(entries)
     oversized = _without_kept(oversized, entries)
     swap_store = _store()
-    swap_jobs = swap_store.replace_jobs() if swap_store is not None and mode == "live" else {}
+    swap_jobs = swap_store.replace_jobs() if swap_store is not None else {}
+    swap_ignored = swap_store.swap_ignored() if swap_store is not None else {}
     look_data = data.get("look") or model.build_look([])
-    oversized_checked = []
-    if swap_jobs:
+    oversized_attempted = []
+    oversized_ignored = []
+
+    def _decorate_attempted(row, job):
+        c = dict(row)
+        st = str(job.get("state") or "")
+        is_failed = st == "failed"
+        c["attempt_state"] = "failed" if is_failed else "skipped"
+        c["attempt_label"] = "Failed" if is_failed else "Skipped"
+        c["attempt_tone"] = "error" if is_failed else "warn"
+        reason = activity._redact_urls(str(job.get("message") or ("Swap failed" if is_failed else "No good swap found")))
+        c["attempt_reason"] = reason
+        c["no_swap_reason"] = reason
+        c["attempt_ts"] = int(job.get("finished_at") or job.get("updated") or job.get("updated_at") or job.get("at") or 0)
+        c["can_add"] = bool(job.get("can_add"))
+        c["detail_url"] = url_for("preview.activity_detail", entry_kind="swap", detail_key=str(row.get("id") or ""))
+        return c
+
+    def _decorate_ignored(row, ig_rec, job):
+        c = dict(row)
+        rec = ig_rec if isinstance(ig_rec, dict) else {}
+        c["ignored_at"] = int(rec.get("ts") or 0)
+        c["ignored_reason"] = activity._redact_urls(str(rec.get("reason") or (job or {}).get("message") or "Ignored"))
+        return c
+
+    if swap_jobs or swap_ignored:
         active_oversized = []
         for row in oversized:
+            rid = str(row.get("id") or "")
             if replace.stale_completed(row, swap_jobs):
                 continue
-            checked_job = replace.no_good_swap(row, swap_jobs)
-            if checked_job is not None:
-                c = dict(row)
-                c["no_swap_reason"] = str(checked_job.get("message") or "No good swap found")
-                oversized_checked.append(c)
+            if rid in swap_ignored:
+                oversized_ignored.append(_decorate_ignored(row, swap_ignored.get(rid), swap_jobs.get(rid)))
+                continue
+            att_job = replace.attempted_swap(row, swap_jobs)
+            if att_job is not None:
+                oversized_attempted.append(_decorate_attempted(row, att_job))
                 continue
             active_oversized.append(row)
         oversized = active_oversized
+        oversized_attempted.sort(key=lambda r: (-int(r.get("attempt_ts") or 0), str(r.get("title") or "").lower()))
+        oversized_ignored.sort(key=lambda r: (-int(r.get("ignored_at") or 0), str(r.get("title") or "").lower()))
+
         look_data = json_copy(look_data)
         for key in ("h264", "uhd"):
             block = look_data.get(key)
@@ -587,29 +621,38 @@ def _context(active):
                 continue
             before = list(block.get("items") or [])
             after = []
-            checked_rows = []
+            attempted_rows = []
+            ignored_rows = []
             changed = False
             for row in before:
+                rid = str(row.get("id") or "")
                 if replace.stale_completed(row, swap_jobs):
                     changed = True
                     continue
-                checked_job = replace.no_good_swap(row, swap_jobs)
-                if checked_job is not None:
-                    c = dict(row)
-                    c["no_swap_reason"] = str(checked_job.get("message") or "No good swap found")
-                    checked_rows.append(c)
+                if rid in swap_ignored:
+                    ignored_rows.append(_decorate_ignored(row, swap_ignored.get(rid), swap_jobs.get(rid)))
+                    changed = True
+                    continue
+                att_job = replace.attempted_swap(row, swap_jobs)
+                if att_job is not None:
+                    attempted_rows.append(_decorate_attempted(row, att_job))
                     changed = True
                     continue
                 after.append(row)
+            attempted_rows.sort(key=lambda r: (-int(r.get("attempt_ts") or 0), str(r.get("title") or "").lower()))
+            ignored_rows.sort(key=lambda r: (-int(r.get("ignored_at") or 0), str(r.get("title") or "").lower()))
             if changed:
                 block["items"] = after
                 block["count"] = len(after)
                 block["bytes"] = sum(int(row.get("bytes") or 0) for row in after)
                 if "saving_bytes" in block:
                     block["saving_bytes"] = sum(int(row.get("saving_bytes") or 0) for row in after)
-            if checked_rows:
-                block["checked"] = checked_rows
-                block["checked_count"] = len(checked_rows)
+            block["attempted"] = attempted_rows
+            block["attempted_count"] = len(attempted_rows)
+            block["ignored"] = ignored_rows
+            block["ignored_count"] = len(ignored_rows)
+            block["checked"] = attempted_rows
+            block["checked_count"] = len(attempted_rows)
         data["look"] = look_data
     data["summary"] = dict(data.get("summary") or {})
     data["summary"]["oversized_count"] = len(oversized)
@@ -626,7 +669,9 @@ def _context(active):
         "thresholds": _thresholds(),
         "entries": entries,
         "oversized": oversized,
-        "oversized_checked": oversized_checked,
+        "oversized_attempted": oversized_attempted,
+        "oversized_ignored": oversized_ignored,
+        "oversized_checked": oversized_attempted,
         "summary": data["summary"],
         "tree": data["tree"],
         "look": _decorate_look(data.get("look") or model.build_look([]), links, entries),
@@ -1162,8 +1207,9 @@ def api_replace_search():
     item_id = str(request.args.get("id") or "")
     efficient = request.args.get("efficient") == "1"
     swap = request.args.get("swap") == "1"
+    manual = request.args.get("manual") == "1"
     try:
-        return jsonify(replace.search(_cfg(), item_id, efficient=efficient, swap=swap))
+        return jsonify(replace.search(_cfg(), item_id, efficient=efficient, swap=swap, manual=manual))
     except replace.ReplaceError as exc:
         return jsonify({"error": str(exc)}), exc.status
 
@@ -1179,14 +1225,86 @@ def api_replace_grab():
     body = _json_dict()
     try:
         episodes = body.get("episodes") if isinstance(body.get("episodes"), list) else None
+        release = body.get("release") if isinstance(body.get("release"), dict) else None
         return jsonify(replace.grab(
             _cfg(), _store(), str(body.get("id") or ""),
             str(body.get("guid") or ""), int(body.get("indexer_id") or 0),
-            episodes=episodes))
+            episodes=episodes, release=release))
     except replace.ReplaceError as exc:
         return jsonify({"error": str(exc)}), exc.status
     except (TypeError, ValueError):
         return jsonify({"error": "Pick a release."}), 400
+
+
+@bp.route("/api/replace/ignore", methods=["POST"])
+def api_replace_ignore():
+    if not _check_csrf():
+        return jsonify({"error": "missing CSRF token"}), 400
+    store = _store()
+    if store is None:
+        return jsonify({"error": "Store is unavailable."}), 503
+    body = _json_dict()
+    ignore = body.get("ignore", True) is not False
+    ids = body.get("ids") if isinstance(body.get("ids"), list) else []
+    if body.get("id"):
+        ids = list(ids) + [body.get("id")]
+    clean_ids = list(dict.fromkeys(str(i).strip() for i in ids if isinstance(i, (str, int)) and str(i).strip()))
+    if not clean_ids:
+        return jsonify({"error": "id is required"}), 400
+    import time as _time
+    now_ts = int(_time.time())
+    ignored_map = {}
+    for item_id in clean_ids:
+        if ignore:
+            rec = {
+                "id": item_id,
+                "title": str(body.get("title") or item_id),
+                "subtitle": str(body.get("subtitle") or ""),
+                "kind": str(body.get("kind") or ("show" if item_id.startswith(("season-", "show-")) else "movie")),
+                "bytes": int(body.get("bytes") or 0),
+                "quality": str(body.get("quality") or ""),
+                "reason": str(body.get("reason") or "Ignored"),
+                "ts": now_ts,
+            }
+            ignored_map = store.set_swap_ignored(item_id, rec)
+        else:
+            ignored_map = store.set_swap_ignored(item_id, None)
+    return jsonify({"ok": True, "ignored": ignored_map})
+
+
+@bp.route("/api/activity/cancel", methods=["POST"])
+def api_activity_cancel():
+    if not _check_csrf():
+        return jsonify({"error": "missing CSRF token"}), 400
+    body = _json_dict()
+    kind = str(body.get("kind") or "").strip().lower()
+    item_id = str(body.get("id") or "").strip()
+    if kind in ("swap", "fix"):
+        denied = _require_delete()
+        if denied:
+            return denied
+    msg = ""
+    if kind == "swap":
+        _mode, _err = _prepare()
+        try:
+            res = replace.cancel_swap(_cfg(), _store(), item_id)
+            msg = str(res.get("message") or "Swap cancelled.")
+        except replace.ReplaceError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+    elif kind == "fix":
+        res = fixes.cancel_job()
+        if not res.get("ok"):
+            return jsonify({"error": str(res.get("error") or "No fix job is running.")}), 409
+        msg = str(res.get("message") or "Stopping library fixes…")
+    elif kind == "scan":
+        mon = _monitor()
+        if mon is None or not mon.cancel_scan():
+            return jsonify({"error": "No directory scan is running."}), 409
+        msg = "Directory scan cancelled."
+    else:
+        return jsonify({"error": "This task cannot be cancelled."}), 400
+    mode = library.source_of(_cfg())
+    return jsonify({"ok": True, "message": msg, "activity": _activity_data(mode, "ready")})
 
 
 @bp.route("/api/replace/add", methods=["POST"])

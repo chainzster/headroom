@@ -3,10 +3,16 @@
 {% block title %}Oversized{% endblock %}
 
 {% block content %}
+{% set attempted = oversized_attempted or [] %}
+{% set ignored = oversized_ignored or [] %}
+{% set has_any = (oversized|length + attempted|length + ignored|length) > 0 %}
+{% set default_tab = 'active' if oversized else ('attempted' if attempted else ('ignored' if ignored else 'active')) %}
 <header class="page-head">
   <h1>Oversized</h1>
   {% if state == 'ready' and oversized %}
   <p class="lede"><span data-oversized-count>{{ summary.oversized_count }}</span> big files. Smaller versions would save about <strong data-oversized-bytes>{{ summary.oversized_bytes|size }}</strong>. {{ info('Files at least twice the target size for their length and resolution. A film also has to be at least 2 GB over. A TV season lists only the episodes that qualify, and only when those episodes are at least 2 GB over together. Watch history and favourites do not decide this list. A Keep still leaves the title off.', 'What appears here') }}</p>
+  {% elif state == 'ready' and (attempted or ignored) %}
+  <p class="lede">All oversized titles have already been attempted or ignored. Review them in the tabs below.</p>
   {% else %}
   <p class="lede">Big files compared with a typical copy of the same length and resolution.</p>
   {% endif %}
@@ -20,103 +26,164 @@
     {{ state_panel('error', 'Couldn’t compare sizes', service_error or 'Radarr and Sonarr didn’t respond. Nothing has been changed.',
                    'Try again', url_for('preview.oversized')) }}
   </section>
-{% elif not oversized %}
+{% elif not has_any %}
   <section class="card">
     {{ state_panel('empty', 'Nothing worth shrinking', 'No file is far enough over a typical copy.', glyph='check') }}
   </section>
 {% else %}
-  {% set largest = oversized|map(attribute='bytes')|max %}
-  <div class="list-head">
-    <label class="check">
-      <input type="checkbox" data-select-all-swaps>
-      <span>Select all</span>
-    </label>
+  <div class="swap-subtabs act-filter-seg" role="tablist" aria-label="Oversized swap status" data-swap-tabs>
+    <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'active' else 'false' }}" class="act-seg-btn{% if default_tab == 'active' %} is-active{% endif %}" data-swap-tab="active">
+      <span>To swap</span><span class="act-seg-count" data-swap-tab-count="active">{{ oversized|length }}</span>
+    </button>
+    <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'attempted' else 'false' }}" class="act-seg-btn{% if default_tab == 'attempted' %} is-active{% endif %}" data-swap-tab="attempted">
+      <span>Attempted</span><span class="act-seg-count" data-swap-tab-count="attempted">{{ attempted|length }}</span>
+    </button>
+    <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'ignored' else 'false' }}" class="act-seg-btn{% if default_tab == 'ignored' %} is-active{% endif %}" data-swap-tab="ignored"{% if not ignored %} hidden{% endif %}>
+      <span>Ignored</span><span class="act-seg-count" data-swap-tab-count="ignored">{{ ignored|length }}</span>
+    </button>
   </div>
-  <h2 class="sr-only">Oversized</h2>
-  <ul class="group">
-    {% for item in oversized %}
-    <li class="item big-item" data-swap-candidate data-bytes="{{ item.bytes }}" data-id="{{ item.id }}" data-savings="{{ item.savings_bytes }}">
-      <label class="check swap-check">
-        <input type="checkbox" data-swap value="{{ item.id }}" data-save="{{ item.savings_bytes }}" data-title="{{ item.title }}{% if item.subtitle %} {{ item.subtitle }}{% endif %}" data-bytes="{{ item.bytes }}">
-        <span class="sr-only">Select {{ item.title }}</span>
+
+  <div data-swap-panel="active"{% if default_tab != 'active' %} hidden{% endif %}>
+  {% if not oversized %}
+    <section class="card">
+      {{ state_panel('empty', 'Nothing left to swap', 'Every remaining oversized file has already been attempted or ignored.', glyph='check') }}
+    </section>
+  {% else %}
+    {% set largest = oversized|map(attribute='bytes')|max %}
+    <div class="list-head">
+      <label class="check">
+        <input type="checkbox" data-select-all-swaps>
+        <span>Select all</span>
       </label>
-      <button type="button" class="item-main" aria-expanded="false" aria-controls="big-{{ item.id }}">
-        {{ poster('movie' if item.kind == 'movie' else 'show', item.poster_url) }}
-        <span class="item-text">
-          <span class="item-heading"><span class="item-title">{{ item.title }}</span>{% if item.subtitle %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
-          <span class="item-meta"><span class="type-icon" title="{{ 'Movie' if item.kind == 'movie' else 'TV Show' }}">{{ icon('movie' if item.kind == 'movie' else 'season') }}<span class="sr-only">{{ 'Movie' if item.kind == 'movie' else 'TV Show' }}</span></span><span class="badge">{{ item.quality }}</span> Save about {{ item.savings_bytes|size }}</span>
-        <span class="compare-legend">Current {{ item.bytes|size }} → Typical {{ item.typical_bytes|size }}</span>
-        </span>
-        <span class="item-size">{{ item.bytes|size }}</span>
-        {{ icon('chevron', 'row-chevron') }}
-      </button>
-      <span data-replace-pending hidden>Downloading smaller version</span>
-      <div class="compare" role="img" tabindex="0" aria-label="{{ item.bytes|size }} on disk, typical is {{ item.typical_bytes|size }}"
-           data-tip="{{ item.bytes|size }} on disk&#10;Typical {{ item.typical_bytes|size }} ({{ '%.1f'|format(item.ratio) }}× over)">
-        <span class="compare-track">
-          <span class="compare-actual" style="width: {{ (item.bytes / largest * 100)|round(1) }}%"></span>
-          <span class="compare-typical" style="width: {{ (item.typical_bytes / largest * 100)|round(1) }}%"></span>
-        </span>
-      </div>
-      <div class="item-detail" id="big-{{ item.id }}" hidden>
-        {% if item.summary %}<p class="index-line">{{ item.summary }}</p>{% endif %}
-        <h3>Watch history</h3>
-        <div data-item-history data-id="{{ item.id }}" data-pending="{{ '1' if item.history_pending or item.watchers else '0' }}"
-             data-url="{{ url_for('preview.api_item_history') }}">
-        {{ watch_history(item) }}
+    </div>
+    <h2 class="sr-only">Oversized</h2>
+    <ul class="group">
+      {% for item in oversized %}
+      <li class="item big-item" data-swap-candidate data-bytes="{{ item.bytes }}" data-id="{{ item.id }}" data-savings="{{ item.savings_bytes }}">
+        <label class="check swap-check">
+          <input type="checkbox" data-swap value="{{ item.id }}" data-save="{{ item.savings_bytes }}" data-title="{{ item.title }}{% if item.subtitle %} {{ item.subtitle }}{% endif %}" data-bytes="{{ item.bytes }}">
+          <span class="sr-only">Select {{ item.title }}</span>
+        </label>
+        <button type="button" class="item-main" aria-expanded="false" aria-controls="big-{{ item.id }}">
+          {{ poster('movie' if item.kind == 'movie' else 'show', item.poster_url) }}
+          <span class="item-text">
+            <span class="item-heading"><span class="item-title">{{ item.title }}</span>{% if item.subtitle %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
+            <span class="item-meta"><span class="type-icon" title="{{ 'Movie' if item.kind == 'movie' else 'TV Show' }}">{{ icon('movie' if item.kind == 'movie' else 'season') }}<span class="sr-only">{{ 'Movie' if item.kind == 'movie' else 'TV Show' }}</span></span><span class="badge">{{ item.quality }}</span> Save about {{ item.savings_bytes|size }}</span>
+            <span class="compare-legend">Current {{ item.bytes|size }} → Typical {{ item.typical_bytes|size }}</span>
+          </span>
+          <span class="item-size">{{ item.bytes|size }}</span>
+          {{ icon('chevron', 'row-chevron') }}
+        </button>
+        <span data-replace-pending hidden>Downloading smaller version</span>
+        <div class="compare" role="img" tabindex="0" aria-label="{{ item.bytes|size }} on disk, typical is {{ item.typical_bytes|size }}"
+             data-tip="{{ item.bytes|size }} on disk&#10;Typical {{ item.typical_bytes|size }} ({{ '%.1f'|format(item.ratio) }}× over)">
+          <span class="compare-track">
+            <span class="compare-actual" style="width: {{ (item.bytes / largest * 100)|round(1) }}%"></span>
+            <span class="compare-typical" style="width: {{ (item.typical_bytes / largest * 100)|round(1) }}%"></span>
+          </span>
         </div>
-        <div class="detail-foot">
-          {{ row_menu(item.title, item.links, item.resolution ~ ' · ' ~ item.codec) }}
-          <button type="button" class="btn btn-small" data-replace data-swap-one="1" data-id="{{ item.id }}" data-efficient="0" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-save="{{ item.savings_bytes }}">Swap for a smaller version</button>
+        <div class="item-detail" id="big-{{ item.id }}" hidden>
+          {% if item.summary %}<p class="index-line">{{ item.summary }}</p>{% endif %}
+          <h3>Watch history</h3>
+          <div data-item-history data-id="{{ item.id }}" data-pending="{{ '1' if item.history_pending or item.watchers else '0' }}"
+               data-url="{{ url_for('preview.api_item_history') }}">
+          {{ watch_history(item) }}
+          </div>
+          <div class="detail-foot">
+            {{ row_menu(item.title, item.links, item.resolution ~ ' · ' ~ item.codec) }}
+            <button type="button" class="btn btn-quiet btn-small" data-swap-ignore data-id="{{ item.id }}" data-title="{{ item.title }}" data-subtitle="{{ item.subtitle or '' }}" data-kind="{{ item.kind }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-reason="Ignored from Oversized">Ignore</button>
+            <button type="button" class="btn btn-small" data-replace data-swap-one="1" data-id="{{ item.id }}" data-efficient="0" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-save="{{ item.savings_bytes }}">Swap for a smaller version</button>
+          </div>
         </div>
-      </div>
-    </li>
-    {% endfor %}
-  </ul>
-  <div class="dock" data-swap-dock role="region" aria-label="Selected titles" hidden>
-    <p aria-live="polite"><strong data-swap-count></strong><span data-swap-bytes></span></p>
-    <button type="button" class="btn btn-quiet" data-swap-clear>Clear selection</button>
-    <button type="button" class="btn btn-primary" data-swap-bulk data-swap-oversized="1">Swap for a smaller version</button>
+      </li>
+      {% endfor %}
+    </ul>
+    <div class="dock" data-swap-dock role="region" aria-label="Selected titles" hidden>
+      <p aria-live="polite"><strong data-swap-count></strong><span data-swap-bytes></span></p>
+      <button type="button" class="btn btn-quiet" data-swap-clear>Clear selection</button>
+      <button type="button" class="btn btn-primary" data-swap-bulk data-swap-oversized="1">Swap for a smaller version</button>
+    </div>
+    <p class="footnote" data-swap-status data-swap-result></p>
+  {% endif %}
   </div>
-  <p class="footnote" data-swap-status data-swap-result></p>
-{% endif %}
-{% if state == 'ready' and oversized_checked %}
-<section class="card checked-swaps-card">
-  <details class="settings-disclose checked-swaps" data-checked-swaps>
-    <summary class="settings-disclose-head">
-      <span class="settings-disclose-text">
-        <h2 class="card-title">Checked — no good swap found</h2>
-        <span class="settings-disclose-summary">{{ oversized_checked|length }} {{ 'title' if oversized_checked|length == 1 else 'titles' }} excluded from estimates</span>
-      </span>
-      {{ icon('chevron', 'disclosure') }}
-    </summary>
-    <div class="settings-disclose-body">
-      <p class="card-sub">Already searched with no equivalent-quality smaller version available. They stay off your list unless the file changes or you check again.</p>
-      <ul class="group checked-swaps-list">
-        {% for item in oversized_checked %}
-        {% set is_tv = item.kind != 'movie' %}
-        <li class="look-item checked-swap-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}">
-          <div class="row look-row checked-swap-row has-art">
+
+  <div data-swap-panel="attempted"{% if default_tab != 'attempted' %} hidden{% endif %}>
+    {% if not attempted %}
+    <section class="card">
+      {{ state_panel('empty', 'No attempted swaps yet', 'Failed or skipped swaps will appear here so you can retry, swap manually, or ignore them.', glyph='check') }}
+    </section>
+    {% else %}
+    <p class="card-sub swap-tab-note">Previously attempted swaps that failed or had no equivalent-quality smaller version. Excluded from savings estimates until the file changes.</p>
+    <ul class="group attempted-swaps-list">
+      {% for item in attempted %}
+      {% set is_tv = item.kind != 'movie' %}
+      <li class="look-item attempted-swap-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}">
+        <div class="attempted-swap-body">
+          <div class="row look-row has-art">
             <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
             <span class="row-text item-text">
-              <span class="row-heading item-heading"><span class="row-title item-title">{{ item.title }}</span></span>
+              <span class="row-heading item-heading activity-row-head">
+                <span class="row-title item-title">{{ item.title }}</span>
+                <span class="act-pill act-pill-{{ item.attempt_tone }}">{{ item.attempt_label }}</span>
+              </span>
               <span class="item-meta">
                 <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
                 {% if item.subtitle %}{{ item.subtitle }}{% endif %}
                 {% if item.quality %}<span class="badge">{{ item.quality }}</span>{% endif %}
               </span>
-              <span class="row-sub checked-swap-reason">{{ item.no_swap_reason }}</span>
+              <span class="row-sub checked-swap-reason">{{ item.attempt_reason }}{% if item.attempt_ts %} · {{ item.attempt_ts|ago }}{% endif %}</span>
             </span>
             <span class="row-value item-size">{{ item.bytes|size }}</span>
-            <button type="button" class="btn btn-quiet btn-small" data-replace data-swap-one="1" data-id="{{ item.id }}" data-efficient="0" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-save="{{ item.savings_bytes }}">Check again</button>
           </div>
-          <span data-replace-pending hidden>Checking again…</span>
-        </li>
-        {% endfor %}
-      </ul>
-    </div>
-  </details>
-</section>
+          <div class="attempted-swap-actions">
+            {% if item.can_add %}
+            <button type="button" class="btn btn-primary btn-small" data-swap-add-radarr data-id="{{ item.id }}">Add to Radarr</button>
+            {% else %}
+            <button type="button" class="btn btn-primary btn-small" data-manual-swap data-id="{{ item.id }}" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-efficient="0" data-swap-one="1" data-links-json='{{ (item.links or [])|tojson }}'>Manual swap</button>
+            <button type="button" class="btn btn-small" data-replace data-swap-one="1" data-id="{{ item.id }}" data-efficient="0" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-save="{{ item.savings_bytes }}">Try again</button>
+            {% endif %}
+            <button type="button" class="btn btn-quiet btn-small" data-swap-ignore data-id="{{ item.id }}" data-title="{{ item.title }}" data-subtitle="{{ item.subtitle or '' }}" data-kind="{{ item.kind }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-reason="{{ item.attempt_reason }}">Ignore</button>
+            <a class="btn btn-quiet btn-small" href="{{ item.detail_url }}">Details</a>
+            {{ row_menu(item.title, item.links, (item.resolution or '') ~ (' · ' ~ item.codec if item.codec else '')) }}
+          </div>
+        </div>
+        <span data-replace-pending hidden>Checking again…</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+
+  <div data-swap-panel="ignored"{% if default_tab != 'ignored' %} hidden{% endif %}>
+    {% if not ignored %}
+    <section class="card">
+      {{ state_panel('empty', 'No ignored titles', 'Ignored titles will stay here and out of savings estimates.', glyph='check') }}
+    </section>
+    {% else %}
+    <p class="card-sub swap-tab-note">Titles you chose to skip. They stay out of your swap queue and space-saving estimates.</p>
+    <ul class="group ignored-swaps-list">
+      {% for item in ignored %}
+      {% set is_tv = item.kind != 'movie' %}
+      <li class="look-item ignored-swap-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}">
+        <div class="row look-row has-art">
+          <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
+          <span class="row-text item-text">
+            <span class="row-heading item-heading"><span class="row-title item-title">{{ item.title }}</span></span>
+            <span class="item-meta">
+              <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
+              {% if item.subtitle %}{{ item.subtitle }}{% endif %}
+              {% if item.quality %}<span class="badge">{{ item.quality }}</span>{% endif %}
+            </span>
+            <span class="row-sub">{{ item.ignored_reason }}{% if item.ignored_at %} · {{ item.ignored_at|ago }}{% endif %}</span>
+          </span>
+          <span class="row-value item-size">{{ item.bytes|size }}</span>
+          <button type="button" class="btn btn-quiet btn-small" data-swap-unignore data-id="{{ item.id }}">Un-ignore</button>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
 {% endif %}
 {% endblock %}
 
@@ -131,9 +198,25 @@
   </div>
 </dialog>
 
+<dialog class="sheet manual-swap-sheet" data-manual-swap-dialog aria-labelledby="manual-swap-title">
+  <div class="sheet-inner">
+    <header class="sheet-head">
+      <div>
+        <h2 id="manual-swap-title" data-manual-swap-title>Manual swap</h2>
+        <p class="card-sub" data-manual-swap-sub></p>
+      </div>
+      <button type="button" class="icon-btn" data-manual-swap-close aria-label="Close">{{ icon('close') }}</button>
+    </header>
+    <div class="sheet-scroll" data-manual-swap-body></div>
+    <p class="footnote" data-manual-swap-status role="status" aria-live="polite" hidden></p>
+  </div>
+</dialog>
+
 <div hidden data-replace-config
      data-add="{{ url_for('preview.api_replace_add') }}"
      data-status="{{ url_for('preview.api_replace_status') }}"
-     data-start="{{ url_for('preview.api_replace_start') }}"></div>
-
+     data-start="{{ url_for('preview.api_replace_start') }}"
+     data-search="{{ url_for('preview.api_replace_search') }}"
+     data-grab="{{ url_for('preview.api_replace_grab') }}"
+     data-ignore="{{ url_for('preview.api_replace_ignore') }}"></div>
 {% endblock %}

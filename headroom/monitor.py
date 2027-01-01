@@ -32,6 +32,7 @@ class Monitor:
         self._poll_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._scan_proc = None
+        self._scan_cancelled = False
         self._threads = []
 
     # -- quota --------------------------------------------------------------
@@ -128,7 +129,22 @@ class Monitor:
             if self.scanning:
                 return False
             self.scanning = True
+            self._scan_cancelled = False
             return True
+
+    def cancel_scan(self) -> bool:
+        """Terminate an active directory scan subprocess cleanly."""
+        with self._scan_lock:
+            if not self.scanning:
+                return False
+            self._scan_cancelled = True
+            proc = self._scan_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return True
 
     def scan_once(self) -> None:
         """Run a scan now, in this thread, unless one is already running."""
@@ -157,6 +173,9 @@ class Monitor:
                           dup_min=self.cfg.duplicate_min_mb * 1024 * 1024,
                           previous=previous,
                           on_proc=_set_proc)
+            if self._scan_cancelled or self._stop.is_set():
+                log.info("Directory scan cancelled")
+                return
             report = build_report(result, tr, library.library_guard(self.cfg, self.store))
             report["videos"] = result.get("videos") or []
             report["mtimes"] = result.get("mtimes") or {}
@@ -174,15 +193,22 @@ class Monitor:
         except ScanError as exc:
             if self._stop.is_set():
                 log.info("Directory scan stopped during shutdown")
+            elif self._scan_cancelled:
+                log.info("Directory scan cancelled")
             else:
                 self.scan_error = str(exc)
                 log.error("Directory scan failed: %s", exc)
         except Exception as exc:
-            self.scan_error = "Unexpected error: %s" % exc
-            log.exception("Unexpected error during directory scan")
+            if self._scan_cancelled:
+                log.info("Directory scan cancelled")
+            else:
+                self.scan_error = "Unexpected error: %s" % exc
+                log.exception("Unexpected error during directory scan")
         finally:
             with self._scan_lock:
                 self.scanning = False
+                self._scan_proc = None
+                self._scan_cancelled = False
 
     def _scan_loop(self) -> None:
         # Skip the start-up scan if a recent one exists (e.g. after a restart).

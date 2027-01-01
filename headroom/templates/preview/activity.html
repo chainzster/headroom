@@ -3,7 +3,7 @@
 {% block title %}Activity{% endblock %}
 
 {% block content %}
-<div data-activity-root data-url="{{ url_for('preview.api_activity') }}">
+<div data-activity-root data-url="{{ url_for('preview.api_activity') }}" data-cancel-url="{{ url_for('preview.api_activity_cancel') }}">
 {{ page_head('Activity', 'Running tasks and the full log of everything Headroom has swapped, skipped, fixed, and reclaimed.') }}
 
 <section class="card" aria-labelledby="in-progress-title" data-activity-running>
@@ -13,7 +13,7 @@
   </div>
   <ul class="group activity-list" data-activity-running-list{% if not activity.in_progress %} hidden{% endif %}>
     {% for item in activity.in_progress %}
-    <li>
+    <li class="activity-row-wrap">
       <a class="row activity-row" href="{{ item.href }}">
         <span class="tile tile-live" aria-hidden="true"><span class="spinner"></span></span>
         <span class="row-text">
@@ -31,6 +31,14 @@
         {% if item.saving_bytes %}<span class="row-value">~{{ item.saving_bytes|compact }}</span>{% endif %}
         {{ icon('chevron', 'row-chevron') }}
       </a>
+      {% if item.cancellable %}
+      <button type="button" class="btn btn-quiet btn-small activity-cancel-btn"
+              data-activity-cancel
+              data-cancel-kind="{{ item.kind }}"
+              data-cancel-id="{{ item.id }}"
+              data-cancel-title="{{ item.title }}"
+              {% if item.cancel_confirm %}data-cancel-confirm="{{ item.cancel_confirm }}"{% endif %}>Cancel</button>
+      {% endif %}
     </li>
     {% endfor %}
   </ul>

@@ -552,14 +552,22 @@ def test_no_good_swap_excludes_checked_items_from_active_estimates_and_reappears
 
     older_html = client.get("/headroom/reclaim/older").data.decode("utf-8")
     assert "Active Film" in older_html
-    assert "Checked — no good swap found" in older_html
+    assert "Attempted" in older_html
+    assert "Manual swap" in older_html
+    assert "Try again" in older_html
+    assert "Ignore" in older_html
+    assert "/headroom/activity/swap/movie-1" in older_html
     assert "Only micro-encode releases available" in older_html
-    assert "Check again" in older_html
     # Estimate must be 5 GB (Active Film only), NOT 11 GB
     assert "5.0" in older_html and "11.0" not in older_html
 
     over_html = client.get("/headroom/reclaim/oversized").data.decode("utf-8")
-    assert "Checked — no good swap found" in over_html
+    assert "Attempted" in over_html
+    assert "Manual swap" in over_html
+    assert "Try again" in over_html
+    assert "Ignore" in over_html
+    assert "/headroom/activity/swap/movie-1" in over_html
+    assert "Only micro-encode releases available" in over_html
     assert ">1</span> big files" in over_html
     assert "5.0" in over_html and "11.0" not in over_html
 
