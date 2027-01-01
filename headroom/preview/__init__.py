@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import hmac
+import os
 import secrets
 
 from flask import (Blueprint, abort, current_app, g, jsonify, redirect, render_template,
@@ -90,17 +91,73 @@ def _prepare():
         return library.source_of(cfg), str(exc)
 
 
-def _decorate_look(look, links):
+def _decorate_look(look, links, entries=None):
     look = json_copy(look)
+    by_id = {}
+    by_title = {}
+    by_path = {}
+    for entry in entries or []:
+        info = (entry.get("poster_url"), entry.get("kind") or "movie", entry.get("show_status") or "")
+        eid = str(entry.get("id") or "")
+        if eid:
+            by_id[eid] = info
+        for season in entry.get("seasons") or []:
+            sid = str(season.get("id") or "")
+            if sid:
+                by_id[sid] = info
+        title_key = str(entry.get("title") or "").strip().lower()
+        if title_key and title_key not in by_title:
+            by_title[title_key] = info
+        for raw_path in [entry.get("path") or ""] + list(entry.get("files") or []):
+            norm = str(raw_path or "").rstrip("/").lower()
+            if norm:
+                by_path[norm] = info
+                parent = os.path.dirname(norm)
+                if parent and parent not in by_path:
+                    by_path[parent] = info
     for key in ("h264", "uhd"):
         items = []
         for item in (look.get(key) or {}).get("items") or []:
             row = dict(item)
-            kind = "show" if str(row.get("id") or "").startswith("season-") else row.get("kind") or "movie"
+            item_id = str(row.get("id") or "")
+            is_season = item_id.startswith("season-")
+            lookup = by_id.get(item_id) or (by_id.get(str(row.get("show_id") or "")) if row.get("show_id") else None)
+            if not lookup and row.get("title"):
+                lookup = by_title.get(str(row.get("title") or "").strip().lower())
+            kind = "show" if is_season else (row.get("kind") or (lookup[1] if lookup else "movie"))
+            if kind == "season":
+                kind = "show"
+            row["kind"] = kind
+            poster_url = lookup[0] if lookup else None
+            if not poster_url and row.get("poster_key"):
+                poster_url = _poster_url(row.get("poster_key"))
+            row["poster_url"] = poster_url
+            row["show_status"] = row.get("show_status") or (lookup[2] if lookup else "")
             row["links"] = model.entry_links({"kind": kind, "links_src": row.get("links_src") or {}}, links)
             items.append(row)
         if key in look:
             look[key]["items"] = items
+    if "duplicates" in look and isinstance(look["duplicates"], dict):
+        dup_items = []
+        for item in look["duplicates"].get("items") or []:
+            row = dict(item)
+            is_tv = row.get("media") == "tv" or str(row.get("id") or "").startswith("tvcopy-")
+            lookup = None
+            for cand_path in (row.get("kept_path"), row.get("path")):
+                norm = str(cand_path or "").rstrip("/").lower()
+                if not norm:
+                    continue
+                lookup = by_path.get(norm) or by_path.get(os.path.dirname(norm))
+                if lookup:
+                    break
+            if not lookup and row.get("title"):
+                base_title = str(row.get("title") or "").split(" · ", 1)[0].strip().lower()
+                lookup = by_title.get(base_title)
+            row["kind"] = "show" if is_tv else (lookup[1] if lookup else "movie")
+            row["poster_url"] = lookup[0] if lookup else None
+            row["show_status"] = lookup[2] if lookup else ""
+            dup_items.append(row)
+        look["duplicates"]["items"] = dup_items
     return look
 
 
@@ -507,7 +564,7 @@ def _context(active):
         "oversized": oversized,
         "summary": data["summary"],
         "tree": data["tree"],
-        "look": _decorate_look(data.get("look") or model.build_look([]), links),
+        "look": _decorate_look(data.get("look") or model.build_look([]), links, entries),
         "library_fixes": _decorate_fixes(_library_fixes(mode, data)),
         "activity": _activity_data(mode, state),
         "reclaim_sub": "",
@@ -614,7 +671,7 @@ def fixes_page():
 
 @bp.route("/more")
 def more():
-    return render_template("preview/more.html", **_base_context("more"))
+    return redirect(url_for("preview.settings"), code=302)
 
 
 @bp.route("/api/reclaim/entries")
@@ -767,8 +824,10 @@ def api_push_prefs():
 
 
 @bp.route("/oversized")
+@bp.route("/reclaim/oversized")
 def oversized():
-    context = _context("oversized")
+    context = _context("reclaim")
+    context["reclaim_sub"] = "oversized"
     return render_template(PAGES["oversized"], **context)
 
 

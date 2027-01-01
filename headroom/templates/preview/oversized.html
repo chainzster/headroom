@@ -11,6 +11,8 @@
   <p class="lede">Big files compared with a typical copy of the same length and resolution.</p>
   {% endif %}
 </header>
+{% include "preview/_reclaim_tabs.html" %}
+<p class="back-link"><a href="{{ url_for('preview.reclaim') }}">‹ Reclaim</a></p>
 {% if state == 'loading' %}
   {{ skeleton_rows(5) }}
 {% elif state == 'error' %}
@@ -42,7 +44,7 @@
         {{ poster('movie' if item.kind == 'movie' else 'show', item.poster_url) }}
         <span class="item-text">
           <span class="item-heading"><span class="item-title">{{ item.title }}</span>{% if item.subtitle %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
-          <span class="item-meta"><span class="badge">{{ item.quality }}</span> Save about {{ item.savings_bytes|size }}</span>
+          <span class="item-meta"><span class="type-icon" title="{{ 'Movie' if item.kind == 'movie' else 'TV Show' }}">{{ icon('movie' if item.kind == 'movie' else 'season') }}<span class="sr-only">{{ 'Movie' if item.kind == 'movie' else 'TV Show' }}</span></span><span class="badge">{{ item.quality }}</span> Save about {{ item.savings_bytes|size }}</span>
         <span class="compare-legend">Current {{ item.bytes|size }} → Typical {{ item.typical_bytes|size }}</span>
         </span>
         <span class="item-size">{{ item.bytes|size }}</span>

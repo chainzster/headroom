@@ -1,32 +1,66 @@
 {% extends "preview/base.html" %}
-{% from "preview/_macros.html" import page_head %}
+{% from "preview/_macros.html" import icon, page_head, refresh_control, theme_choices %}
 {% block title %}Settings{% endblock %}
 
 {% block content %}
 {{ page_head('Settings', 'Key users count more. A title they watched has a lower Deletability, and a watch in the last 90 days stays protected.') }}
 
-<section class="card">
-  <h2 class="card-title">Key users</h2>
-  <p class="card-sub">Pick the people whose plays should weigh more. The list comes from Plex and Tautulli.</p>
-  {% if saved %}<p class="save-note" role="status">Saved.</p>{% endif %}
-  <form method="post" class="settings-form">
-    <input type="hidden" name="csrf" value="{{ csrf_token }}">
-    {% if users %}
-    <ul class="group settings-users">
-      {% for name in users %}
+<div class="phone-settings-only">
+  <section class="card">
+    <ul class="group">
       <li>
-        <label class="row">
-          <input type="checkbox" name="key_user" value="{{ name }}"{% if name in key_users %} checked{% endif %}>
-          <span class="row-text"><span class="row-title">{{ name }}</span></span>
-        </label>
+        <a class="row" href="{{ url_for('preview.storage') }}">
+          <span class="tile tile-plain">{{ icon('storage') }}</span>
+          <span class="row-text"><span class="row-title">Files</span></span>
+          {{ icon('chevron', 'row-chevron') }}
+        </a>
       </li>
-      {% endfor %}
     </ul>
-    {% else %}
-    <p class="card-sub">Users will appear after the first sync.</p>
+  </section>
+  <section class="card more-tools">
+    {{ refresh_control(sync) }}
+    <p class="phone-more-label">Appearance</p>
+    {{ theme_choices() }}
+    {% if auth_enabled %}
+    <button type="button" class="nav-control more-sign-out" data-sign-out data-logout-url="{{ url_for('api_auth_logout') }}">
+      {{ icon('logout') }}<span>Sign out</span>
+    </button>
     {% endif %}
-    <button type="submit" class="btn btn-primary">Save</button>
-  </form>
+  </section>
+</div>
+
+<section class="card">
+  <details class="settings-disclose" data-key-users-disclose>
+    <summary class="settings-disclose-head">
+      <span class="settings-disclose-text">
+        <h2 class="card-title">Key users</h2>
+        <span class="settings-disclose-summary" data-key-users-summary>{% if key_users %}{{ key_users|sort|join(', ') }}{% else %}None selected{% endif %}</span>
+      </span>
+      {{ icon('chevron', 'disclosure') }}
+    </summary>
+    <div class="settings-disclose-body">
+      <p class="card-sub">Pick the people whose plays should weigh more. The list comes from Plex and Tautulli.</p>
+      <form method="post" class="settings-form">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        {% if users %}
+        <ul class="group settings-users">
+          {% for name in users %}
+          <li>
+            <label class="row">
+              <input type="checkbox" name="key_user" value="{{ name }}"{% if name in key_users %} checked{% endif %}>
+              <span class="row-text"><span class="row-title">{{ name }}</span></span>
+            </label>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="card-sub">Users will appear after the first sync.</p>
+        {% endif %}
+        <button type="submit" class="btn btn-primary">Save</button>
+      </form>
+    </div>
+  </details>
+  {% if saved %}<p class="save-note" role="status">Saved.</p>{% endif %}
 </section>
 
 <section class="card" data-notify

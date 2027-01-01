@@ -262,10 +262,13 @@ def test_fixture_fixes_page_lists_all_three_groups(tmp_path):
     overview = client.get("/headroom/").data.decode("utf-8")
     assert "Library fixes" in overview
     assert "missing in Plex" in overview
-    more = client.get("/headroom/more").data.decode("utf-8")
-    assert ">More</h1>" in more
-    assert "Oversized" in more
-    assert 'data-theme-choice="system"' in more
+    more = client.get("/headroom/more")
+    assert more.status_code == 302
+    assert more.headers["Location"].endswith("/headroom/settings")
+    settings_page = client.get("/headroom/settings").data.decode("utf-8")
+    assert ">Settings</h1>" in settings_page
+    assert "Files" in settings_page
+    assert 'data-theme-choice="system"' in settings_page
     old = client.get("/headroom/look/duplicates")
     assert old.status_code == 302
     assert old.headers["Location"].endswith("/reclaim/duplicates")

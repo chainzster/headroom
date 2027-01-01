@@ -2781,6 +2781,9 @@ def build_look(entries: Optional[List[Dict]] = None) -> Dict[str, Any]:
                     "year": entry.get("year") or "",
                     "added_ts": season.get("added_ts") or "",
                     "manager": entry.get("manager") or "",
+                    "poster_key": entry.get("poster_key") or "",
+                    "show_id": entry["id"],
+                    "show_status": entry.get("show_status") or "",
                 }
                 if family == "H.264":
                     saving = _h264_saving({
@@ -2883,6 +2886,8 @@ def _look_item(entry: Dict, saving: int) -> Dict:
         "subtitle": str(entry.get("year") or "") if entry.get("year") else "", "bytes": entry["bytes"],
         "quality": entry.get("quality") or "", "codec": entry.get("codec_family") or "",
         "saving_bytes": saving, "links_src": entry.get("links_src") or {},
+        "poster_key": entry.get("poster_key") or "",
+        "show_status": entry.get("show_status") or "",
         "path": entry.get("path") or "", "year": entry.get("year") or "",
         "added_ts": entry.get("added_ts") or "", "manager": entry.get("manager") or "",
     }

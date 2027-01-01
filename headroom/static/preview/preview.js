@@ -370,6 +370,7 @@
   function initNavigationFeedback() {
     var bar = $("[data-nav-progress]");
     var timer = null;
+    var prevCurrent = null;
     function showBar(url) {
       if (!bar) return;
       bar.hidden = false;
@@ -395,6 +396,11 @@
       document.documentElement.classList.remove("is-navigating");
       var sk = $("[data-skeleton]");
       if (sk) sk.hidden = true;
+      if (prevCurrent) {
+        $$(".nav-list a[aria-current]").forEach(function (el) { el.removeAttribute("aria-current"); });
+        prevCurrent.setAttribute("aria-current", "page");
+        prevCurrent = null;
+      }
       $$("a.is-pressed").forEach(function (a) { a.classList.remove("is-pressed"); });
     }
     document.addEventListener("click", function (ev) {
@@ -408,6 +414,11 @@
       if (/\/(api|art|static|avatar)\//.test(url.pathname)) return;
       if (url.pathname === location.pathname && url.search === location.search) return;
       a.classList.add("is-pressed");
+      if (a.closest && a.closest(".nav-list")) {
+        prevCurrent = $(".nav-list a[aria-current='page']");
+        $$(".nav-list a[aria-current]").forEach(function (el) { el.removeAttribute("aria-current"); });
+        a.setAttribute("aria-current", "page");
+      }
       showBar(url);
     }, false);
     window.addEventListener("pageshow", hideBar);
@@ -415,8 +426,23 @@
       if (!ev.defaultPrevented && ev.target.tagName === "FORM") showBar(null);
     });
   }
+  function initKeyUsersSummary() {
+    var box = $("[data-key-users-disclose]");
+    var summary = $("[data-key-users-summary]");
+    if (!box || !summary) return;
+    function update() {
+      var names = $$('input[name="key_user"]:checked', box)
+        .map(function (el) { return el.value; })
+        .sort(function (a, b) { return a.localeCompare(b); });
+      summary.textContent = names.length ? names.join(", ") : "None selected";
+    }
+    box.addEventListener("change", function (ev) {
+      if (ev.target && ev.target.name === "key_user") update();
+    });
+  }
   function initShell() {
     initNavigationFeedback();
+    initKeyUsersSummary();
     initTips();
     var title = $(".page-head h1"), bar = $("[data-topbar]"), barTitle = $("[data-topbar-title]");
     if (title && bar && barTitle && "IntersectionObserver" in window) {

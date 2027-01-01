@@ -124,7 +124,7 @@ def test_browser_navigation_gets_loading_shell_then_page(tmp_path):
     store = Store(cfg.db_path)
     app = create_app(cfg, store, Monitor(cfg, store))
     client = app.test_client()
-    for path in ("/", "/reclaim", "/oversized", "/storage", "/fixes", "/more", "/settings",
+    for path in ("/", "/reclaim", "/oversized", "/reclaim/oversized", "/storage", "/fixes", "/activity", "/settings",
                  "/reclaim/older", "/reclaim/kept"):
         shell = client.get(path if path != "/" else "/", headers={"Sec-Fetch-Mode": "navigate"})
         assert shell.status_code == 200, path

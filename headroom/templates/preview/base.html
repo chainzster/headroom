@@ -66,16 +66,17 @@
             {% for key, label, endpoint in [
                 ('ranked', 'Ranked', 'preview.reclaim'),
                 ('never', 'Never watched', 'preview.reclaim_never'),
+                ('oversized', 'Oversized', 'preview.oversized'),
+                ('older', 'Older format', 'preview.reclaim_look'),
                 ('duplicates', 'Duplicates', 'preview.reclaim_look'),
                 ('incomplete', 'Incomplete', 'preview.reclaim_look'),
-                ('older', 'Older format', 'preview.reclaim_look'),
                 ('music', 'Music', 'preview.reclaim_look'),
                 ('kept', 'Kept', 'preview.reclaim_kept')] %}
             <li>
               {% if key in ('duplicates', 'incomplete', 'older', 'music') %}
               <a href="{{ url_for(endpoint, kind=key) }}"{% if reclaim_sub == key %} aria-current="page"{% endif %}>{{ label }}</a>
-              {% elif key == 'kept' %}
-              <a href="{{ url_for(endpoint) }}"{% if reclaim_sub == 'kept' %} aria-current="page"{% endif %}>{{ label }}</a>
+              {% elif key in ('kept', 'oversized') %}
+              <a href="{{ url_for(endpoint) }}"{% if reclaim_sub == key %} aria-current="page"{% endif %}>{{ label }}</a>
               {% else %}
               <a href="{{ url_for(endpoint) }}"{% if reclaim_sub == key or (key == 'ranked' and active == 'reclaim' and not reclaim_sub) %} aria-current="page"{% endif %}>{{ label }}</a>
               {% endif %}
@@ -97,18 +98,13 @@
           </a>
         </li>
         <li class="nav-desktop-only">
-          <a href="{{ url_for('preview.oversized') }}"{% if active == 'oversized' %} aria-current="page"{% endif %}>
-            {{ icon('oversized') }}<span>Oversized</span>
-          </a>
-        </li>
-        <li class="nav-desktop-only">
           <a href="{{ url_for('preview.storage') }}"{% if active == 'storage' %} aria-current="page"{% endif %}>
             {{ icon('storage') }}<span>Files</span>
           </a>
         </li>
         <li class="nav-phone-only">
-          <a href="{{ url_for('preview.more') }}"{% if active in ('more', 'oversized', 'storage', 'settings') %} aria-current="page"{% endif %}>
-            {{ icon('more') }}<span>More</span>
+          <a href="{{ url_for('preview.settings') }}"{% if active in ('settings', 'more', 'storage') %} aria-current="page"{% endif %}>
+            {{ icon('settings') }}<span>Settings</span>
           </a>
         </li>
       </ul>

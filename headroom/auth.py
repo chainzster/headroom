@@ -563,13 +563,21 @@ def public_devices(store: Store, current_device_id: Optional[str] = None) -> Lis
 
 
 def _issue_device_session(store: Store, req, cfg: Config) -> Tuple[str, Dict[str, Any]]:
+    old_token = req.cookies.get(COOKIE_NAME)
+    if old_token:
+        existing = store.get_device_by_token_hash(hash_token(old_token))
+        if existing:
+            store.delete_device(existing["id"])
     raw_token = generate_device_token()
     ua = req.headers.get("User-Agent") or ""
+    ip = client_ip(req)
+    if ua:
+        store.delete_devices_matching(ua, ip)
     device = store.create_device(
         token_hash=hash_token(raw_token),
         name=device_name_from_ua(ua),
         user_agent=ua,
-        ip=client_ip(req),
+        ip=ip,
     )
     return raw_token, device
 

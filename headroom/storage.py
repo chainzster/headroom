@@ -1477,6 +1477,17 @@ class Store:
             cur = db.execute("DELETE FROM devices WHERE id = ?", (str(device_id),))
             return cur.rowcount > 0
 
+    def delete_devices_matching(self, user_agent: str, ip: str) -> int:
+        ua = str(user_agent or "")
+        if not ua:
+            return 0
+        with self._lock, self._connect() as db:
+            cur = db.execute(
+                "DELETE FROM devices WHERE user_agent = ? AND ip = ?",
+                (ua, str(ip or "")),
+            )
+            return cur.rowcount
+
     def delete_other_devices(self, keep_device_id: str) -> int:
         with self._lock, self._connect() as db:
             cur = db.execute("DELETE FROM devices WHERE id != ?", (str(keep_device_id),))

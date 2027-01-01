@@ -1,5 +1,5 @@
 {% extends "preview/base.html" %}
-{% from "preview/_macros.html" import icon, page_head, state_panel, row_menu %}
+{% from "preview/_macros.html" import icon, page_head, state_panel, row_menu, poster %}
 {% block title %}{{ look_title }}{% endblock %}
 
 {% block content %}
@@ -31,10 +31,19 @@
 </div>
 <ul class="group" data-duplicates>
   {% for item in block['items'] %}
+  {% set is_tv = item.kind == 'show' or item.media == 'tv' %}
   <li class="look-item" data-id="{{ item.id }}" data-path="{{ item.path }}" data-bytes="{{ item.bytes }}">
-    <label class="row partial-row">
+    <label class="row partial-row has-art">
       <input type="checkbox" value="{{ item.id }}" data-duplicate>
-      <span class="row-text"><span class="row-title">{{ item.title }}</span><span class="row-sub file-name" title="{{ item.path }}">{{ item.path }}</span>{% if item.kept_label %}<span class="row-sub">Keep {{ item.kept_label }}</span>{% endif %}</span>
+      <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
+      <span class="row-text item-text">
+        <span class="row-title item-title">{{ item.title }}</span>
+        <span class="item-meta">
+          <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
+          {% if item.kept_label %} Keep {{ item.kept_label }}{% endif %}
+        </span>
+        <span class="row-sub file-name" title="{{ item.path }}">{{ item.path }}</span>
+      </span>
       <span class="row-value">{{ item.bytes|size }}</span>
     </label>
     {{ row_menu(item.title, [], item.path) }}
@@ -61,8 +70,9 @@
 <ul class="group" data-partials>
   {% for item in block['items'] %}
   <li class="look-item" data-path="{{ item.path }}" data-bytes="{{ item.bytes }}" data-quality="" data-codec="" data-added="" data-manager="" data-year="">
-    <label class="row partial-row">
+    <label class="row partial-row has-art">
       <input type="checkbox" value="{{ item.id }}" data-partial>
+      <span class="tile tile-other" aria-hidden="true">{{ icon('other') }}</span>
       {% set parts = item.name|filename_parts %}
       <span class="row-text"><span class="row-title file-name" title="{{ item.name }}"><span class="file-name-start">{{ parts[0] }}</span><span class="file-name-end">{{ parts[1] }}</span></span><span class="row-sub">Incomplete download</span></span>
       <span class="row-value">{{ item.bytes|size }}</span>
@@ -92,17 +102,29 @@
 {% endif %}
 <ul class="group">
   {% for item in block['items'] %}
+  {% set is_tv = item.kind == 'show' or item.kind == 'season' %}
   <li class="look-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}"{% if look_kind == 'h264' or look_kind == 'uhd' %} data-swap-candidate{% endif %} data-savings="{{ item.saving_bytes or 0 }}" data-quality="{{ item.quality or '' }}" data-path="{{ item.path or '' }}" data-year="{{ item.year or '' }}" data-codec="{{ item.codec or '' }}" data-added="{{ item.added_ts or '' }}" data-manager="{{ item.manager or '' }}">
-    <div class="row look-row">
+    <div class="row look-row{% if look_kind == 'h264' %} has-art{% else %} has-tile{% endif %}">
       {% if look_kind == 'h264' %}
       <label class="check"><input type="checkbox" data-swap value="{{ item.id }}" data-save="{{ item.saving_bytes }}" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}"><span class="sr-only">Select {{ item.title }}</span></label>
+      <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
+      {% else %}
+      <span class="tile tile-music" aria-hidden="true">{{ icon('music') }}</span>
       {% endif %}
-      <span class="row-text">
-        <span class="row-heading"><span class="row-title">{{ item.title or item.name }}</span>{% if item.subtitle and look_kind != 'h264' %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
-        <span class="row-sub">{% if look_kind == 'h264' and item.subtitle %}{{ item.subtitle }}{% if item.quality %} · {% endif %}{% endif %}{% if item.files %}{{ item.files|count }} files{% elif item.quality %}{{ item.quality }}{% endif %}</span>
-        {% if look_kind == 'h264' and item.saving_bytes %}<span class="row-sub save-about">Save about {{ item.saving_bytes|size }}</span>{% endif %}
+      <span class="row-text item-text">
+        <span class="row-heading item-heading"><span class="row-title item-title">{{ item.title or item.name }}</span>{% if item.subtitle and look_kind != 'h264' %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
+        {% if look_kind == 'h264' %}
+        <span class="item-meta">
+          <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
+          {% if item.subtitle %}{{ item.subtitle }}{% endif %}
+          {% if item.quality %}<span class="badge">{{ item.quality }}</span>{% endif %}
+        </span>
+        {% if item.saving_bytes %}<span class="row-sub save-about">Save about {{ item.saving_bytes|size }}</span>{% endif %}
+        {% else %}
+        <span class="row-sub">{% if item.files %}{{ item.files|count }} files{% elif item.quality %}{{ item.quality }}{% endif %}</span>
+        {% endif %}
       </span>
-      <span class="row-value">{{ item.bytes|size }}</span>
+      <span class="row-value item-size">{{ item.bytes|size }}</span>
       {% if look_kind == 'h264' %}
       <button type="button" class="btn btn-small" data-replace data-id="{{ item.id }}" data-efficient="1" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}">Swap</button>
       {% endif %}

@@ -639,7 +639,8 @@ def test_theme_defaults_to_system_and_phone_uses_one_more_menu(env):
     assert 'data-theme-choice="dark"' in body
     assert "data-theme-toggle" not in body
     assert "phone-tools" not in body
-    assert 'href="/headroom/more"' in body
+    assert 'href="/headroom/settings"' in body
+    assert 'href="/headroom/more"' not in body
     assert "phone-more" not in body
     assert "Settings" in body
     assert 'savedTheme === "light" || savedTheme === "dark"' in body

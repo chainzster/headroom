@@ -206,7 +206,7 @@ def test_four_k_page_is_gone_and_large_versions_redirects(tmp_path):
     assert client.get("/headroom/reclaim/4k").status_code == 404
     redirected = client.get("/headroom/reclaim/large")
     assert redirected.status_code == 302
-    assert redirected.headers["Location"].endswith("/headroom/oversized")
+    assert redirected.headers["Location"].endswith("/headroom/reclaim/oversized")
 
 
 def test_manifest_icons_are_opaque_and_sized(tmp_path):
