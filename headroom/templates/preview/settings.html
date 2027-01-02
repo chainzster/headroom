@@ -44,6 +44,9 @@
       <label class="notify-level"><span>Nearly full at</span><span class="notify-level-input"><input type="number" name="nearly_full_percent" min="2" max="99" step="1" value="{{ notify.nearly_full_percent|round|int }}"><span>% used</span></span></label>
       <label class="notify-toggle"><input type="checkbox" name="sync"{% if notify.sync %} checked{% endif %}><span>Sync problem</span></label>
       <label class="notify-toggle"><input type="checkbox" name="stuck"{% if notify.stuck %} checked{% endif %}><span>Stuck download</span></label>
+      <label class="notify-toggle"><input type="checkbox" name="swap_complete"{% if notify.swap_complete %} checked{% endif %}><span>Swap complete</span></label>
+      <label class="notify-toggle"><input type="checkbox" name="swap_failed"{% if notify.swap_failed %} checked{% endif %}><span>Swap failed</span></label>
+      <label class="notify-toggle"><input type="checkbox" name="swap_skipped"{% if notify.swap_skipped %} checked{% endif %}><span>Swap skipped</span></label>
     </div>
     <button type="submit" class="btn">Save alerts</button>
   </form>

@@ -27,7 +27,7 @@
   </div>
 </section>
 
-{% if not library_fixes.count and not library_fixes.ignored %}
+{% if not library_fixes.count %}
 <section class="card">
   {{ state_panel('empty', 'Nothing to fix', 'Plex, Radarr, and Sonarr agree with the files on disk.', glyph='check') }}
 </section>
@@ -84,7 +84,12 @@
         </button>
         <span class="item-trail">
           <span class="item-size"><span>{{ item.bytes|size }}</span></span>
-          <span class="item-actions">{{ row_menu(item.title, item.links) }}</span>
+          <span class="item-actions">
+            <button type="button" class="keep tip-btn" data-fix-ignore="{{ item.id }}" data-tip="Keep" aria-pressed="false" aria-label="Keep {{ item.title }}">
+              <span class="keep-off">{{ icon('shield') }}</span><span class="keep-on">{{ icon('shield-on') }}</span>
+            </button>
+            {{ row_menu(item.title, item.links) }}
+          </span>
         </span>
       </div>
       <p class="fix-row-error" data-fix-row-error hidden role="alert"></p>
@@ -104,7 +109,6 @@
               <div class="fix-show-actions">
                 <button type="button" class="btn btn-small btn-primary" data-pick-match data-id="{{ item.id }}" data-tvdb="{{ best.tvdb_id }}" data-title="{{ best.title }}" data-year="{{ best.year or 0 }}">This is right</button>
                 <button type="button" class="btn btn-small btn-quiet" data-choose-another data-id="{{ item.id }}">Choose another</button>
-                <button type="button" class="btn btn-small btn-quiet" data-fix-ignore="{{ item.id }}">Ignore</button>
               </div>
             </div>
             <div class="fix-picker-alt" data-picker-alt hidden></div>
@@ -125,7 +129,6 @@
             <div class="fix-search-row">
               <input type="search" class="fix-search-input" data-picker-query placeholder="Search Radarr…" value="{{ item.title }}">
               <button type="button" class="btn btn-small" data-picker-search data-id="{{ item.id }}">Search</button>
-              <button type="button" class="btn btn-small btn-quiet" data-fix-ignore="{{ item.id }}">Ignore</button>
             </div>
           {% else %}
             <p class="card-sub" data-picker-loading>Looking up matches…</p>
@@ -133,9 +136,6 @@
         </div>
         {% else %}
         {% if item.warning %}<p class="fix-detail-warn">{{ item.warning }}</p>{% endif %}
-        <div class="fix-detail-actions">
-          <button type="button" class="btn btn-small btn-quiet" data-fix-ignore="{{ item.id }}">Ignore</button>
-        </div>
         {% endif %}
       </div>
     </li>
@@ -151,7 +151,7 @@
       <span>Needs a decision</span>
       <span class="nav-count" data-decision-count="{{ group.key }}">{{ group.decision_items|length }}</span>
     </summary>
-    <p class="card-sub fix-decision-note">No automatic match was found in Radarr or Sonarr. Ignore items you don’t want managed, or search for a match.</p>
+    <p class="card-sub fix-decision-note">No automatic match was found in Radarr or Sonarr. Keep items you want Headroom to leave alone, or search for a match.</p>
     <ol class="group items" data-fix-decision-list="{{ group.key }}">
       {% for item in group['decision_items'] %}
       <li class="item fix-item fix-decision-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes }}" data-path="{{ item.path }}" data-year="{{ item.year or '' }}" data-title="{{ item.title }}" data-media="{{ item.media or 'movie' }}" data-group="{{ group.key }}" data-warning-kind="no_match" data-selectable="0">
@@ -165,7 +165,11 @@
             </span>
           </button>
           <span class="item-trail">
-            <button type="button" class="btn btn-small btn-quiet" data-fix-ignore="{{ item.id }}">Ignore</button>
+            <span class="item-actions">
+              <button type="button" class="keep tip-btn" data-fix-ignore="{{ item.id }}" data-tip="Keep" aria-pressed="false" aria-label="Keep {{ item.title }}">
+                <span class="keep-off">{{ icon('shield') }}</span><span class="keep-on">{{ icon('shield-on') }}</span>
+              </button>
+            </span>
           </span>
         </div>
         <div class="item-detail" id="fix-detail-{{ item.id }}" hidden>
@@ -174,7 +178,6 @@
             <div class="fix-search-row">
               <input type="search" class="fix-search-input" data-picker-query placeholder="Search {{ 'Sonarr' if item.media == 'tv' else 'Radarr' }}…" value="{{ item.title }}">
               <button type="button" class="btn btn-small" data-picker-search data-id="{{ item.id }}">Search</button>
-              <button type="button" class="btn btn-small btn-quiet" data-fix-ignore="{{ item.id }}">Ignore</button>
             </div>
             <ul class="fix-cand-list" data-cand-list></ul>
           </div>
@@ -186,27 +189,7 @@
   {% endif %}
 </section>
 {% endfor %}
-
-<details class="card fix-ignored" data-fix-ignored{% if not library_fixes.ignored %} hidden{% endif %}>
-  <summary class="fix-decision-summary">
-    <span>Ignored</span>
-    <span class="nav-count" data-ignored-count>{{ library_fixes.ignored|length if library_fixes.ignored else 0 }}</span>
-  </summary>
-  <ul class="group" data-fix-ignored-list>
-    {% for item in library_fixes.ignored or [] %}
-    <li class="row fix-ignored-row" data-ignored-id="{{ item.id }}">
-      <span class="row-text">
-        <span class="row-title">{{ item.title }}{% if item.year and not (item.title or '').rstrip().endswith('(' ~ item.year ~ ')') %} ({{ item.year }}){% endif %}</span>
-        <span class="row-sub">{{ item.group_label or '' }}{% if item.path %} · {{ item.path }}{% endif %}</span>
-      </span>
-      <button type="button" class="btn btn-small btn-quiet" data-fix-unignore="{{ item.id }}">Un-ignore</button>
-    </li>
-    {% endfor %}
-  </ul>
-</details>
 {% endif %}
-
-
 
 <div class="dock" data-fix-dock role="region" aria-label="Selected fixes" hidden
      data-plan="{{ url_for('preview.api_fixes_plan') }}"
@@ -214,7 +197,7 @@
      data-status="{{ url_for('preview.api_fixes_status') }}">
   <p aria-live="polite"><strong data-fix-dock-label></strong></p>
   <div class="dock-actions">
-    <button type="button" class="btn btn-quiet" data-fix-dock-ignore>Ignore</button>
+    <button type="button" class="btn btn-quiet" data-fix-dock-ignore>Keep</button>
     <button type="button" class="btn btn-primary" data-fix-run>Fix</button>
   </div>
 </div>

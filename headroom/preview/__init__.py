@@ -221,24 +221,43 @@ def _apply_keeps(entries):
                 entry["seasons"] = [s for s in entry["seasons"] if s["id"] not in gone]
 
 
-def _without_kept(oversized, entries):
-    kept = {entry["id"] for entry in entries if entry.get("kept")}
-    for entry in entries:
+def _kept_id_set(entries):
+    kept = {str(entry["id"]) for entry in (entries or []) if entry.get("kept") and entry.get("id")}
+    for entry in entries or []:
         if entry.get("kept"):
             for season in entry.get("seasons") or []:
-                kept.add(season.get("id"))
-    kept.update(library.load_keeps(_cfg(), _store()) or [])
-    out = []
-    for row in oversized:
-        item_id = str(row.get("id") or "")
-        if item_id in kept:
-            continue
-        if item_id.startswith("season-"):
-            parts = item_id.split("-")
-            if len(parts) == 3 and ("show-%s" % parts[1]) in kept:
-                continue
-        out.append(row)
-    return out
+                if season.get("id"):
+                    kept.add(str(season["id"]))
+    store = _store()
+    kept.update(str(i) for i in (library.load_keeps(_cfg(), store) or []) if i)
+    if store is not None:
+        kept.update(str(i) for i in (store.swap_ignored() or {}).keys() if i)
+        kept.update(str(i) for i in (store.fix_ignored() or {}).keys() if i)
+    if library.source_of(_cfg()) != "live":
+        kept.update(str(i) for i in (fixes._FIXTURE_IGNORED or {}).keys() if i)
+    return kept
+
+
+def _is_row_kept(row, kept_ids):
+    if not row or not kept_ids:
+        return False
+    item_id = str(row.get("id") or "")
+    if item_id and item_id in kept_ids:
+        return True
+    if item_id.startswith("season-"):
+        parts = item_id.split("-")
+        if len(parts) == 3 and ("show-%s" % parts[1]) in kept_ids:
+            return True
+    for ref_key in ("show_id", "entry_id"):
+        ref = str(row.get(ref_key) or "")
+        if ref and ref in kept_ids:
+            return True
+    return False
+
+
+def _without_kept(rows, entries, kept_ids=None):
+    kept = kept_ids if kept_ids is not None else _kept_id_set(entries)
+    return [row for row in (rows or []) if not _is_row_kept(row, kept)]
 
 
 def _align_disk_totals(data):
@@ -382,13 +401,17 @@ def _decorate_fixes(found):
 
 
 def _library_fixes(mode, data, include_ignored: bool = False):
+    store = _store()
     if mode != "live":
         found = fixes.fixture_fixes()
         resolved = set(fixes._FIXTURE_RESOLVED)
         matches = dict(fixes._FIXTURE_MATCHES)
-        ignored = {} if include_ignored else dict(fixes._FIXTURE_IGNORED)
+        ignored = {}
+        if not include_ignored:
+            ignored.update(fixes._FIXTURE_IGNORED)
+            for kid in library.load_keeps(_cfg(), store) or []:
+                ignored.setdefault(str(kid), {"id": str(kid)})
         return fixes.apply_user_state(found, resolved, matches, ignored)
-    store = _store()
     found = data.get("library_fixes")
     synced_at = 0
     if store is not None:
@@ -409,7 +432,9 @@ def _library_fixes(mode, data, include_ignored: bool = False):
         resolved = {k for k, v in res_map.items() if int(v or 0) >= synced_at}
         matches = store.fix_matches()
         if not include_ignored:
-            ignored = store.fix_ignored()
+            ignored = dict(store.fix_ignored() or {})
+            for kid in library.load_keeps(_cfg(), store) or []:
+                ignored.setdefault(str(kid), {"id": str(kid)})
     return fixes.apply_user_state(found, resolved, matches, ignored)
 
 
@@ -566,11 +591,11 @@ def _context(active):
         entries_src, list(data["oversized"]), links, _poster_url)
     _apply_keeps(entries)
     _prefix_entry_avatars(entries)
-    oversized = _without_kept(oversized, entries)
+    kept_ids = _kept_id_set(entries)
+    oversized = _without_kept(oversized, entries, kept_ids)
     swap_store = _store()
     swap_jobs = swap_store.replace_jobs() if swap_store is not None else {}
-    swap_ignored = swap_store.swap_ignored() if swap_store is not None else {}
-    look_data = data.get("look") or model.build_look([])
+    look_data = json_copy(data.get("look") or model.build_look([]))
     oversized_attempted = []
     oversized_ignored = []
 
@@ -589,21 +614,10 @@ def _context(active):
         c["detail_url"] = url_for("preview.activity_detail", entry_kind="swap", detail_key=str(row.get("id") or ""))
         return c
 
-    def _decorate_ignored(row, ig_rec, job):
-        c = dict(row)
-        rec = ig_rec if isinstance(ig_rec, dict) else {}
-        c["ignored_at"] = int(rec.get("ts") or 0)
-        c["ignored_reason"] = activity._redact_urls(str(rec.get("reason") or (job or {}).get("message") or "Ignored"))
-        return c
-
-    if swap_jobs or swap_ignored:
+    if swap_jobs:
         active_oversized = []
         for row in oversized:
-            rid = str(row.get("id") or "")
             if replace.stale_completed(row, swap_jobs):
-                continue
-            if rid in swap_ignored:
-                oversized_ignored.append(_decorate_ignored(row, swap_ignored.get(rid), swap_jobs.get(rid)))
                 continue
             att_job = replace.attempted_swap(row, swap_jobs)
             if att_job is not None:
@@ -612,25 +626,37 @@ def _context(active):
             active_oversized.append(row)
         oversized = active_oversized
         oversized_attempted.sort(key=lambda r: (-int(r.get("attempt_ts") or 0), str(r.get("title") or "").lower()))
-        oversized_ignored.sort(key=lambda r: (-int(r.get("ignored_at") or 0), str(r.get("title") or "").lower()))
 
-        look_data = json_copy(look_data)
-        for key in ("h264", "uhd"):
-            block = look_data.get(key)
-            if not block:
+    def _ensure_look_id(lkey, row):
+        rid = str(row.get("id") or "").strip()
+        if rid:
+            return rid
+        raw_key = str(row.get("path") or row.get("name") or row.get("title") or "").strip().lower()
+        if not raw_key:
+            return ""
+        import hashlib
+        digest = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:12]
+        prefix = "music" if lkey == "music" else ("partial" if lkey == "incomplete" else lkey)
+        rid = "%s-%s" % (prefix, digest)
+        row["id"] = rid
+        return rid
+
+    for key in ("h264", "uhd", "duplicates", "incomplete", "music"):
+        block = look_data.get(key)
+        if not block or not isinstance(block, dict):
+            continue
+        before = list(block.get("items") or [])
+        after = []
+        attempted_rows = []
+        changed = False
+        is_swap_key = key in ("h264", "uhd")
+        for row in before:
+            _ensure_look_id(key, row)
+            if _is_row_kept(row, kept_ids):
+                changed = True
                 continue
-            before = list(block.get("items") or [])
-            after = []
-            attempted_rows = []
-            ignored_rows = []
-            changed = False
-            for row in before:
-                rid = str(row.get("id") or "")
+            if is_swap_key and swap_jobs:
                 if replace.stale_completed(row, swap_jobs):
-                    changed = True
-                    continue
-                if rid in swap_ignored:
-                    ignored_rows.append(_decorate_ignored(row, swap_ignored.get(rid), swap_jobs.get(rid)))
                     changed = True
                     continue
                 att_job = replace.attempted_swap(row, swap_jobs)
@@ -638,22 +664,25 @@ def _context(active):
                     attempted_rows.append(_decorate_attempted(row, att_job))
                     changed = True
                     continue
-                after.append(row)
-            attempted_rows.sort(key=lambda r: (-int(r.get("attempt_ts") or 0), str(r.get("title") or "").lower()))
-            ignored_rows.sort(key=lambda r: (-int(r.get("ignored_at") or 0), str(r.get("title") or "").lower()))
-            if changed:
-                block["items"] = after
+            after.append(row)
+        if changed:
+            block["items"] = after
+            if key == "music":
+                block["count"] = sum(int(row.get("files") or 0) for row in after)
+            else:
                 block["count"] = len(after)
-                block["bytes"] = sum(int(row.get("bytes") or 0) for row in after)
-                if "saving_bytes" in block:
-                    block["saving_bytes"] = sum(int(row.get("saving_bytes") or 0) for row in after)
+            block["bytes"] = sum(int(row.get("bytes") or 0) for row in after)
+            if "saving_bytes" in block:
+                block["saving_bytes"] = sum(int(row.get("saving_bytes") or 0) for row in after)
+        if is_swap_key:
+            attempted_rows.sort(key=lambda r: (-int(r.get("attempt_ts") or 0), str(r.get("title") or "").lower()))
             block["attempted"] = attempted_rows
             block["attempted_count"] = len(attempted_rows)
-            block["ignored"] = ignored_rows
-            block["ignored_count"] = len(ignored_rows)
+            block["ignored"] = []
+            block["ignored_count"] = 0
             block["checked"] = attempted_rows
             block["checked_count"] = len(attempted_rows)
-        data["look"] = look_data
+    data["look"] = look_data
     data["summary"] = dict(data.get("summary") or {})
     data["summary"]["oversized_count"] = len(oversized)
     data["summary"]["oversized_bytes"] = sum(int(row.get("savings_bytes") or 0) for row in oversized)
@@ -813,8 +842,6 @@ def fixes_page():
     context["fix_job"] = fixes.job_status()
     groups = context["library_fixes"].get("groups") or []
     tab = next((group["key"] for group in groups if group.get("count")), "")
-    if not tab and context["library_fixes"].get("ignored"):
-        tab = "ignored"
     context["fix_tab"] = tab
     return render_template("preview/fixes.html", **context)
 
@@ -848,6 +875,9 @@ def settings():
                     "nearly_full": request.form.get("nearly_full") == "on",
                     "sync": request.form.get("sync") == "on",
                     "stuck": request.form.get("stuck") == "on",
+                    "swap_complete": request.form.get("swap_complete") == "on",
+                    "swap_failed": request.form.get("swap_failed") == "on",
+                    "swap_skipped": request.form.get("swap_skipped") == "on",
                     "getting_full_percent": request.form.get("getting_full_percent"),
                     "nearly_full_percent": request.form.get("nearly_full_percent"),
                 })
@@ -1116,21 +1146,112 @@ def _history_entry(item_id):
     return entry, show
 
 
+def _current_username():
+    auth = request.authorization
+    return getattr(g, "auth_user", None) or (auth.username if auth is not None and auth.username else None)
+
+
+def _clear_kept_extras(ids):
+    store = _store()
+    live = library.source_of(_cfg()) == "live"
+    for item_id in ids:
+        if store is not None:
+            store.set_keep_meta(item_id, None)
+            store.set_swap_ignored(item_id, None)
+            store.set_fix_ignored(item_id, None)
+        if not live:
+            fixes._FIXTURE_IGNORED.pop(item_id, None)
+
+
 @bp.route("/reclaim/kept")
 def reclaim_kept():
     context = _context("reclaim")
     context["reclaim_sub"] = "kept"
-    context["kept_items"] = _kept_items(context["entries"])
+    context["kept_items"] = _kept_items(context["entries"], mode=context["source"])
     return render_template("preview/kept.html", **context)
 
 
-def _kept_items(entries):
-    records = {row["id"]: row for row in library.load_keep_records(_cfg(), _store())}
+_KEPT_KIND_LABEL = {
+    "movie": "Movie",
+    "show": "TV Show",
+    "season": "Season",
+    "duplicate": "Duplicate",
+    "incomplete": "Incomplete",
+    "music": "Music",
+    "fix": "Library fix",
+}
+
+
+def _kept_items(entries, mode=None):
+    store = _store()
+    cfg = _cfg()
+    if mode is None:
+        mode = library.source_of(cfg)
+    records = {str(row["id"]): dict(row) for row in library.load_keep_records(cfg, store) if row.get("id")}
+    keep_meta = store.keep_meta() if store is not None else {}
+    swap_ignored = store.swap_ignored() if store is not None else {}
+    fix_ignored = (store.fix_ignored() if store is not None else {}) if mode == "live" else dict(fixes._FIXTURE_IGNORED)
+    if mode == "live" and store is not None:
+        # Also include any legacy swap_ignored or fix_ignored rows not yet in keeps table
+        for item_id, rec in (swap_ignored or {}).items():
+            sid = str(item_id)
+            if sid and sid not in records:
+                records[sid] = {"id": sid, "kept_at": (rec or {}).get("ts") or 0, "kept_by": ""}
+    else:
+        for item_id, rec in (swap_ignored or {}).items():
+            sid = str(item_id)
+            if sid and sid not in records:
+                records[sid] = {"id": sid, "kept_at": (rec or {}).get("ts") or 0, "kept_by": ""}
+    for item_id, rec in (fix_ignored or {}).items():
+        sid = str(item_id)
+        if sid and sid not in records:
+            records[sid] = {"id": sid, "kept_at": (rec or {}).get("ignored_at") or 0, "kept_by": ""}
+
+    # Build raw look & fixes lookup so non-entry items get rich titles/sizes/posters
+    raw_look_by_id = {}
+    raw_fixes_by_id = {}
+    try:
+        raw_data = model.page_data("ready")
+        raw_look = raw_data.get("look") or {}
+        kind_for_look = {
+            "duplicates": "duplicate",
+            "incomplete": "incomplete",
+            "music": "music",
+            "h264": "movie",
+            "uhd": "movie",
+        }
+        for lkey, dkind in kind_for_look.items():
+            for row in (raw_look.get(lkey) or {}).get("items") or []:
+                rid = str(row.get("id") or "").strip()
+                if not rid:
+                    raw_key = str(row.get("path") or row.get("name") or row.get("title") or "").strip().lower()
+                    if raw_key:
+                        import hashlib
+                        digest = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:12]
+                        prefix = "music" if lkey == "music" else ("partial" if lkey == "incomplete" else lkey)
+                        rid = "%s-%s" % (prefix, digest)
+                if rid and rid not in raw_look_by_id:
+                    item_copy = dict(row)
+                    item_copy["id"] = rid
+                    item_copy.setdefault("_look_kind", dkind)
+                    raw_look_by_id[rid] = item_copy
+        all_fixes = _decorate_fixes(_library_fixes(mode, raw_data, include_ignored=True))
+        for grp in all_fixes.get("groups") or []:
+            g_label = grp.get("label") or ""
+            for row in grp.get("items") or []:
+                rid = str(row.get("id") or "")
+                if rid:
+                    fc = dict(row)
+                    fc.setdefault("group_label", g_label)
+                    raw_fixes_by_id[rid] = fc
+    except Exception:
+        pass
+
     found = []
     seen = set()
 
-    def add(item, kind):
-        item_id = item.get("id")
+    def add(item, kind, kind_label=None):
+        item_id = str(item.get("id") or "")
         if not item_id or item_id in seen or item_id not in records:
             return
         record = records[item_id]
@@ -1139,7 +1260,8 @@ def _kept_items(entries):
         found.append({
             "id": item_id,
             "kind": kind,
-            "title": item.get("title") or item_id,
+            "kind_label": kind_label or _KEPT_KIND_LABEL.get(kind, ""),
+            "title": item.get("title") or item.get("name") or item_id,
             "subtitle": item.get("subtitle") or "",
             "bytes": int(item.get("bytes") or 0),
             "poster_url": item.get("poster_url"),
@@ -1159,22 +1281,63 @@ def _kept_items(entries):
                 season_row["subtitle"] = season.get("label") or season.get("subtitle") or ""
                 season_row["poster_url"] = entry.get("poster_url")
                 add(season_row, "season")
+
     for item_id, record in records.items():
         if item_id in seen:
             continue
-        kept_at = record.get("kept_at")
-        found.append({
+        meta = dict(keep_meta.get(item_id) or {})
+        fix_row = raw_fixes_by_id.get(item_id) or {}
+        fix_ig = fix_ignored.get(item_id) or {}
+        swap_ig = swap_ignored.get(item_id) or {}
+        look_row = raw_look_by_id.get(item_id) or {}
+
+        if fix_row or fix_ig or meta.get("kind") == "fix" or item_id.startswith("fix-"):
+            g_label = meta.get("group_label") or fix_row.get("group_label") or fix_ig.get("group_label") or "Library fix"
+            title = meta.get("title") or fix_row.get("title") or fix_ig.get("title") or item_id
+            subtitle = meta.get("subtitle") or g_label
+            add({
+                "id": item_id,
+                "title": title,
+                "subtitle": subtitle,
+                "bytes": int(meta.get("bytes") or fix_row.get("bytes") or fix_ig.get("bytes") or 0),
+                "poster_url": meta.get("poster_url") or fix_row.get("poster_url"),
+            }, "fix", kind_label=g_label)
+            continue
+
+        if look_row:
+            lkind = meta.get("kind") or look_row.get("_look_kind") or "movie"
+            if lkind == "movie" and str(item_id).startswith("season-"):
+                lkind = "season"
+            elif lkind == "movie" and str(item_id).startswith("show-"):
+                lkind = "show"
+            add({
+                "id": item_id,
+                "title": meta.get("title") or look_row.get("title") or look_row.get("name") or item_id,
+                "subtitle": meta.get("subtitle") or look_row.get("subtitle") or (look_row.get("path") if lkind in ("duplicate", "incomplete") else "") or "",
+                "bytes": int(meta.get("bytes") or look_row.get("bytes") or 0),
+                "poster_url": meta.get("poster_url") or look_row.get("poster_url"),
+            }, lkind)
+            continue
+
+        fallback_kind = (
+            meta.get("kind")
+            or swap_ig.get("kind")
+            or ("season" if item_id.startswith("season-")
+                else "show" if item_id.startswith("show-")
+                else "duplicate" if item_id.startswith(("copy-", "tvcopy-"))
+                else "incomplete" if item_id.startswith(("partial-", "inc-"))
+                else "music" if item_id.startswith("music-")
+                else "movie")
+        )
+        add({
             "id": item_id,
-            "kind": "season" if item_id.startswith("season-") else ("show" if item_id.startswith("show-") else "movie"),
-            "title": item_id,
-            "subtitle": "",
-            "bytes": 0,
-            "poster_url": None,
-            "kept_at": kept_at,
-            "kept_when": "Kept earlier" if not kept_at else model.format_day(int(kept_at)),
-            "kept_by": record.get("kept_by") or "",
-        })
-    found.sort(key=lambda row: (-(row.get("kept_at") or 0), row.get("title") or ""))
+            "title": meta.get("title") or swap_ig.get("title") or item_id,
+            "subtitle": meta.get("subtitle") or swap_ig.get("subtitle") or meta.get("path") or "",
+            "bytes": int(meta.get("bytes") or swap_ig.get("bytes") or 0),
+            "poster_url": meta.get("poster_url") or None,
+        }, fallback_kind)
+
+    found.sort(key=lambda row: (-(row.get("kept_at") or 0), str(row.get("title") or "").lower()))
     return found
 
 
@@ -1196,6 +1359,7 @@ def api_unkeep():
     if not ids:
         return jsonify({"error": "id is required"}), 400
     kept = library.unkeep_many(_cfg(), ids, _store())
+    _clear_kept_extras(ids)
     return jsonify({"ok": True, "kept": kept})
 
 
@@ -1241,8 +1405,6 @@ def api_replace_ignore():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
     store = _store()
-    if store is None:
-        return jsonify({"error": "Store is unavailable."}), 503
     body = _json_dict()
     ignore = body.get("ignore", True) is not False
     ids = body.get("ids") if isinstance(body.get("ids"), list) else []
@@ -1251,25 +1413,23 @@ def api_replace_ignore():
     clean_ids = list(dict.fromkeys(str(i).strip() for i in ids if isinstance(i, (str, int)) and str(i).strip()))
     if not clean_ids:
         return jsonify({"error": "id is required"}), 400
-    import time as _time
-    now_ts = int(_time.time())
-    ignored_map = {}
+    username = _current_username()
+    kept_list = []
     for item_id in clean_ids:
-        if ignore:
-            rec = {
-                "id": item_id,
-                "title": str(body.get("title") or item_id),
-                "subtitle": str(body.get("subtitle") or ""),
-                "kind": str(body.get("kind") or ("show" if item_id.startswith(("season-", "show-")) else "movie")),
-                "bytes": int(body.get("bytes") or 0),
-                "quality": str(body.get("quality") or ""),
-                "reason": str(body.get("reason") or "Ignored"),
-                "ts": now_ts,
-            }
-            ignored_map = store.set_swap_ignored(item_id, rec)
-        else:
-            ignored_map = store.set_swap_ignored(item_id, None)
-    return jsonify({"ok": True, "ignored": ignored_map})
+        kept_list = library.set_keep(_cfg(), item_id, ignore, username, store)
+        if store is not None:
+            if ignore:
+                meta = {
+                    "title": str(body.get("title") or item_id),
+                    "subtitle": str(body.get("subtitle") or ""),
+                    "kind": str(body.get("kind") or ("season" if item_id.startswith("season-") else ("show" if item_id.startswith("show-") else "movie"))),
+                    "bytes": int(body.get("bytes") or 0),
+                }
+                store.set_keep_meta(item_id, meta)
+            else:
+                store.set_keep_meta(item_id, None)
+            store.set_swap_ignored(item_id, None)
+    return jsonify({"ok": True, "kept": kept_list, "ignored": {k: True for k in kept_list}})
 
 
 @bp.route("/api/activity/cancel", methods=["POST"])
@@ -1474,7 +1634,7 @@ def api_keep():
     if not _check_csrf():
         return jsonify({"error": "missing CSRF token"}), 400
     body = _json_dict()
-    item_id = str(body.get("id") or "")
+    item_id = str(body.get("id") or "").strip()
     if not item_id:
         return jsonify({"error": "id is required"}), 400
     _mode, error = _prepare()
@@ -1482,9 +1642,25 @@ def api_keep():
         return jsonify({"error": error}), 502
     entries = _copy_entries(model.library_entries())
     _apply_keeps(entries)
-    auth = request.authorization
-    username = getattr(g, "auth_user", None) or (auth.username if auth is not None and auth.username else None)
-    kept = library.set_keep(_cfg(), item_id, bool(body.get("kept")), username, _store())
+    username = _current_username()
+    store = _store()
+    keep_flag = bool(body.get("kept"))
+    kept = library.set_keep(_cfg(), item_id, keep_flag, username, store)
+    if keep_flag:
+        raw_meta = body.get("meta") if isinstance(body.get("meta"), dict) else body
+        has_meta = any(raw_meta.get(k) for k in ("title", "subtitle", "kind", "bytes", "path", "group_label"))
+        if store is not None and has_meta:
+            meta = {
+                "title": str(raw_meta.get("title") or item_id),
+                "subtitle": str(raw_meta.get("subtitle") or ""),
+                "kind": str(raw_meta.get("kind") or ""),
+                "bytes": int(raw_meta.get("bytes") or 0),
+                "path": str(raw_meta.get("path") or ""),
+                "group_label": str(raw_meta.get("group_label") or ""),
+            }
+            store.set_keep_meta(item_id, meta)
+    else:
+        _clear_kept_extras([item_id])
     return jsonify({"ok": True, "kept": kept})
 
 
@@ -1669,6 +1845,8 @@ def api_fixes_ignore():
     if error and mode == "live":
         return jsonify({"error": error}), 502
     data = model.page_data()
+    store = _store()
+    username = _current_username()
     items_out: List[Dict[str, Any]] = []
     if ignored:
         all_found = _library_fixes(mode, data, include_ignored=True)
@@ -1687,27 +1865,36 @@ def api_fixes_ignore():
         for item_id in ids:
             target = by_id.get(item_id) or {}
             g_key = str(target.get("group") or "")
+            g_label = target.get("group_label") or fixes.GROUP_LABEL.get(g_key, g_key)
             meta = {
                 "id": item_id,
                 "title": target.get("title") or (str(body.get("title") or item_id) if len(ids) == 1 else item_id),
                 "year": target.get("year") or 0,
                 "path": target.get("path") or "",
+                "bytes": int(target.get("bytes") or 0),
                 "group": g_key,
-                "group_label": target.get("group_label") or fixes.GROUP_LABEL.get(g_key, g_key),
+                "group_label": g_label,
                 "media": target.get("media") or "movie",
                 "ignored_at": now_ts,
             }
+            library.set_keep(_cfg(), item_id, True, username, store)
             if mode != "live":
                 fixes._FIXTURE_IGNORED[item_id] = meta
-            elif _store() is not None:
-                _store().set_fix_ignored(item_id, meta)
+            elif store is not None:
+                store.set_fix_ignored(item_id, meta)
+            if store is not None:
+                store.set_keep_meta(item_id, {
+                    "title": meta["title"],
+                    "subtitle": g_label,
+                    "kind": "fix",
+                    "bytes": meta["bytes"],
+                    "path": meta["path"],
+                    "group_label": g_label,
+                })
             items_out.append(meta)
     else:
-        for item_id in ids:
-            if mode != "live":
-                fixes._FIXTURE_IGNORED.pop(item_id, None)
-            elif _store() is not None:
-                _store().set_fix_ignored(item_id, None)
+        library.unkeep_many(_cfg(), ids, store)
+        _clear_kept_extras(ids)
     found = _library_fixes(mode, data)
     return jsonify({
         "ok": True,

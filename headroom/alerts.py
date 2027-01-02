@@ -29,6 +29,9 @@ DEFAULT_PREFS = {
     "nearly_full": True,
     "sync": True,
     "stuck": True,
+    "swap_complete": True,
+    "swap_failed": True,
+    "swap_skipped": True,
 }
 
 

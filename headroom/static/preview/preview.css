@@ -725,9 +725,15 @@ a[data-tip], button[data-tip], .shares { -webkit-user-select: none; user-select:
 
 /* ---------- oversized ---------- */
 
-.big-item { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+.big-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; }
 .big-item .swap-check { padding: 18px 0 0 12px; }
-.big-item .item-main { width: 100%; padding: var(--space-3) var(--space-4) var(--space-1) var(--space-2); min-height: 0; }
+.big-item .item-main { width: 100%; padding: var(--space-3) var(--space-2) var(--space-1) var(--space-2); min-height: 0; }
+.big-item .big-actions { display: inline-flex; align-items: center; padding: 14px 10px 0 0; }
+.big-item .big-actions .keep {
+  width: 32px; height: 32px; min-width: 32px; min-height: 32px;
+  display: inline-grid; place-items: center; padding: 0; border-radius: 50%;
+}
+.big-item .big-actions .keep .icon { width: 18px; height: 18px; display: block; }
 .big-item .compare, .big-item .item-detail { grid-column: 1 / -1; }
 .look-item .btn-small { margin: 0 var(--space-4) var(--space-3); }
 .kept-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; transition: opacity 180ms ease; }
@@ -745,6 +751,7 @@ a[data-tip], button[data-tip], .shares { -webkit-user-select: none; user-select:
   align-items: center;
   min-width: 0;
 }
+.kept-row .tile { width: 40px; height: 40px; }
 .kept-row .row-value { white-space: nowrap; }
 .big-item + .big-item::before { left: 68px; }
 .big-item .row-chevron { transition: transform var(--medium) var(--ease); }
@@ -1079,7 +1086,9 @@ button.dir:hover .dir-name { color: var(--accent); }
   .list-head .check { min-height: 44px; }
   .search-field, .sort-field, .search-field input, .sort-field select, .sort-btn { min-height: 44px; height: 44px; }
   .btn, .btn-small { min-height: 44px; }
-  .look-item { grid-template-columns: minmax(0, 1fr) 44px; align-items: center; }
+  .look-item { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .look-item > .look-actions { flex-direction: column; margin-right: 2px; gap: 0; }
+  .big-item .big-actions { padding: 10px 4px 0 0; }
   .kept-item { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
   .kept-item .keep { margin-right: 4px; }
   .kept-row {
@@ -1088,6 +1097,7 @@ button.dir:hover .dir-name { color: var(--accent); }
     align-items: center;
   }
   .kept-row .poster { width: 40px; height: 60px; }
+  .kept-row .tile { width: 40px; height: 40px; }
   .kept-row .row-text { min-width: 0; }
   .kept-row .row-title { overflow-wrap: anywhere; }
   .kept-row .row-value { grid-column: 3; justify-self: start; white-space: nowrap; }
@@ -1216,8 +1226,15 @@ a.icon-btn { text-decoration: none; }
 .row-menu > summary { list-style: none; }
 .menu-item { display: block; width: 100%; padding: 8px 12px; border: 0; background: none; text-align: left; color: var(--text); cursor: pointer; }
 .menu-panel a, .menu-panel .menu-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.look-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.look-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; transition: opacity 180ms ease; }
+.look-item.is-leaving, .big-item.is-leaving { opacity: 0; }
 .look-item > .row-menu { margin-right: 8px; }
+.look-actions { display: inline-flex; align-items: center; gap: 0; margin-right: 8px; flex: none; }
+.look-actions .keep, .look-actions .row-menu > summary {
+  width: 32px; height: 32px; min-width: 32px; min-height: 32px;
+  display: inline-grid; place-items: center; padding: 0; border-radius: 50%;
+}
+.look-actions .keep .icon, .look-actions .row-menu > summary .icon { width: 18px; height: 18px; display: block; }
 .search-field, .sort-field {
   min-height: 38px; height: 38px; border: 0; border-radius: 999px; background: var(--fill);
   box-shadow: none;
@@ -1339,7 +1356,8 @@ a.icon-btn { text-decoration: none; }
 /* Later desktop rules shrink these controls; restore 44pt targets on phones. */
 @media (max-width: 859px) {
   .keep, .row-menu > summary, .icon-btn, .info,
-  .item-trail .keep, .item-trail .row-menu > summary, .kept-item .keep {
+  .item-trail .keep, .item-trail .row-menu > summary, .kept-item .keep,
+  .big-item .big-actions .keep, .look-actions .keep, .look-actions .row-menu > summary {
     width: 44px; height: 44px; min-width: 44px; min-height: 44px;
   }
   .info::after { inset: 0; }
@@ -2809,9 +2827,13 @@ li[data-id] > [data-replace-pending][hidden] { display: none !important; }
 .attempted-swap-actions .btn-quiet:hover {
   background: color-mix(in srgb, var(--fill) 70%, var(--text) 12%);
 }
+.attempted-swap-actions .look-actions {
+  margin-left: auto;
+  margin-right: 0;
+  flex-direction: row;
+}
 .attempted-swap-actions .row-menu {
   position: static;
-  margin-left: auto;
 }
 .ignored-swap-item {
   padding: var(--space-3) var(--space-4);

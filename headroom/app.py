@@ -89,7 +89,9 @@ def _quick_nav_counts(cfg: Config, store: Store, monitor: Monitor) -> tuple[int,
                     res_map = store.fix_resolved()
                     resolved = {k for k, v in res_map.items() if int(v or 0) >= synced_at}
                     matches = store.fix_matches()
-                    ignored = store.fix_ignored()
+                    ignored = dict(store.fix_ignored() or {})
+                    for kid in library.load_keeps(cfg, store) or []:
+                        ignored.setdefault(str(kid), {"id": str(kid)})
                 found = fixes.apply_user_state(raw_fixes, resolved, matches, ignored)
                 fixes_count = int(found.get("fixable") or 0)
         snap = activity.snapshot(cfg, store, monitor, mode=mode, state="ready")

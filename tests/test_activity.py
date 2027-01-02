@@ -724,31 +724,34 @@ def test_attempted_and_ignored_swap_tabs_and_estimates(tmp_path, monkeypatch):
             assert "Download stalled" in attempted_panel
             assert "Only low-bitrate releases available" in attempted_panel
 
-        # Ignore endpoint enforces CSRF
+        # Ignore/keep endpoint enforces CSRF and writes to unified Keeps
         no_csrf = client.post("/headroom/api/replace/ignore", json={"id": "movie-active", "ignore": True})
         assert no_csrf.status_code == 400
 
         r_ig = client.post(
             "/headroom/api/replace/ignore",
-            json={"id": "movie-active", "ignore": True, "title": "Active Film", "bytes": 10 * G, "reason": "Keep remux"},
+            json={"id": "movie-active", "ignore": True, "title": "Active Film", "bytes": 10 * G},
             headers=headers,
         )
         assert r_ig.status_code == 200
-        assert "movie-active" in store.swap_ignored()
+        assert "movie-active" in library.load_keeps(cfg, store)
 
         over_ig = client.get("/headroom/reclaim/oversized?_full=1").data.decode("utf-8")
-        ignored_panel = over_ig.split('data-swap-panel="ignored"')[1]
+        assert 'data-swap-panel="ignored"' not in over_ig
         active_panel = over_ig.split('data-swap-panel="active"')[1].split('data-swap-panel="attempted"')[0]
         assert "movie-active" not in active_panel
-        assert "movie-active" in ignored_panel
-        assert "Keep remux" in ignored_panel
         # Remaining active estimate = cancelled (3G) + changed (2G) = 5.0 GB
         assert "5.0" in over_ig
 
-        # Un-ignore restores title to To swap
-        r_un = client.post("/headroom/api/replace/ignore", json={"id": "movie-active", "ignore": False}, headers=headers)
+        # Appears in unified /reclaim/kept
+        kept_html = client.get("/headroom/reclaim/kept?_full=1").data.decode("utf-8")
+        assert "Active Film" in kept_html
+        assert 'data-id="movie-active"' in kept_html
+
+        # Unkeep restores title to To swap
+        r_un = client.post("/headroom/api/unkeep", json={"id": "movie-active"}, headers=headers)
         assert r_un.status_code == 200
-        assert "movie-active" not in store.swap_ignored()
+        assert "movie-active" not in library.load_keeps(cfg, store)
         over_restored = client.get("/headroom/reclaim/oversized?_full=1").data.decode("utf-8")
         assert "movie-active" in over_restored.split('data-swap-panel="active"')[1].split('data-swap-panel="attempted"')[0]
     finally:

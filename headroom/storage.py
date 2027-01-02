@@ -1005,6 +1005,21 @@ class Store:
             self._save_setting_unlocked(db, "swaps_ignored", current)
             return current
 
+    def keep_meta(self) -> Dict[str, Dict]:
+        raw = self.setting("keep_meta", {})
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def set_keep_meta(self, item_id: str, meta: Optional[Dict]) -> Dict[str, Dict]:
+        with self._lock, self._connect() as db:
+            raw = self._setting_unlocked(db, "keep_meta", {})
+            current = dict(raw) if isinstance(raw, dict) else {}
+            if meta is None:
+                current.pop(str(item_id), None)
+            else:
+                current[str(item_id)] = dict(meta)
+            self._save_setting_unlocked(db, "keep_meta", current)
+            return current
+
     def fix_lookup_cache(self) -> Dict[str, Dict]:
         raw = self.setting("fixes_lookup_cache", {})
         return dict(raw) if isinstance(raw, dict) else {}

@@ -1,18 +1,17 @@
 {% extends "preview/base.html" %}
-{% from "preview/_macros.html" import icon, info, state_panel, skeleton_rows, poster, watch_history, row_menu %}
+{% from "preview/_macros.html" import icon, info, state_panel, skeleton_rows, poster, watch_history, row_menu, keep_btn %}
 {% block title %}Oversized{% endblock %}
 
 {% block content %}
 {% set attempted = oversized_attempted or [] %}
-{% set ignored = oversized_ignored or [] %}
-{% set has_any = (oversized|length + attempted|length + ignored|length) > 0 %}
-{% set default_tab = 'active' if oversized else ('attempted' if attempted else ('ignored' if ignored else 'active')) %}
+{% set has_any = (oversized|length + attempted|length) > 0 %}
+{% set default_tab = 'active' if oversized else ('attempted' if attempted else 'active') %}
 <header class="page-head">
   <h1>Oversized</h1>
   {% if state == 'ready' and oversized %}
   <p class="lede"><span data-oversized-count>{{ summary.oversized_count }}</span> big files. Smaller versions would save about <strong data-oversized-bytes>{{ summary.oversized_bytes|size }}</strong>. {{ info('Files at least twice the target size for their length and resolution. A film also has to be at least 2 GB over. A TV season lists only the episodes that qualify, and only when those episodes are at least 2 GB over together. Watch history and favourites do not decide this list. A Keep still leaves the title off.', 'What appears here') }}</p>
-  {% elif state == 'ready' and (attempted or ignored) %}
-  <p class="lede">All oversized titles have already been attempted or ignored. Review them in the tabs below.</p>
+  {% elif state == 'ready' and attempted %}
+  <p class="lede">All oversized titles have already been attempted. Review them below or manage kept titles in Kept.</p>
   {% else %}
   <p class="lede">Big files compared with a typical copy of the same length and resolution.</p>
   {% endif %}
@@ -38,15 +37,12 @@
     <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'attempted' else 'false' }}" class="act-seg-btn{% if default_tab == 'attempted' %} is-active{% endif %}" data-swap-tab="attempted">
       <span>Attempted</span><span class="act-seg-count" data-swap-tab-count="attempted">{{ attempted|length }}</span>
     </button>
-    <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'ignored' else 'false' }}" class="act-seg-btn{% if default_tab == 'ignored' %} is-active{% endif %}" data-swap-tab="ignored"{% if not ignored %} hidden{% endif %}>
-      <span>Ignored</span><span class="act-seg-count" data-swap-tab-count="ignored">{{ ignored|length }}</span>
-    </button>
   </div>
 
   <div data-swap-panel="active"{% if default_tab != 'active' %} hidden{% endif %}>
   {% if not oversized %}
     <section class="card">
-      {{ state_panel('empty', 'Nothing left to swap', 'Every remaining oversized file has already been attempted or ignored.', glyph='check') }}
+      {{ state_panel('empty', 'Nothing left to swap', 'Every remaining oversized file has already been attempted or kept.', glyph='check') }}
     </section>
   {% else %}
     {% set largest = oversized|map(attribute='bytes')|max %}
@@ -74,6 +70,9 @@
           <span class="item-size">{{ item.bytes|size }}</span>
           {{ icon('chevron', 'row-chevron') }}
         </button>
+        <span class="big-actions">
+          {{ keep_btn(item.id, item.title, item.subtitle or '', item.kind or '', item.bytes or 0) }}
+        </span>
         <span data-replace-pending hidden>Downloading smaller version</span>
         <div class="compare" role="img" tabindex="0" aria-label="{{ item.bytes|size }} on disk, typical is {{ item.typical_bytes|size }}"
              data-tip="{{ item.bytes|size }} on disk&#10;Typical {{ item.typical_bytes|size }} ({{ '%.1f'|format(item.ratio) }}× over)">
@@ -91,7 +90,6 @@
           </div>
           <div class="detail-foot">
             {{ row_menu(item.title, item.links, item.resolution ~ ' · ' ~ item.codec) }}
-            <button type="button" class="btn btn-quiet btn-small" data-swap-ignore data-id="{{ item.id }}" data-title="{{ item.title }}" data-subtitle="{{ item.subtitle or '' }}" data-kind="{{ item.kind }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-reason="Ignored from Oversized">Ignore</button>
             <button type="button" class="btn btn-small" data-replace data-swap-one="1" data-id="{{ item.id }}" data-efficient="0" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-save="{{ item.savings_bytes }}">Swap for a smaller version</button>
           </div>
         </div>
@@ -110,7 +108,7 @@
   <div data-swap-panel="attempted"{% if default_tab != 'attempted' %} hidden{% endif %}>
     {% if not attempted %}
     <section class="card">
-      {{ state_panel('empty', 'No attempted swaps yet', 'Failed or skipped swaps will appear here so you can retry, swap manually, or ignore them.', glyph='check') }}
+      {{ state_panel('empty', 'No attempted swaps yet', 'Failed or skipped swaps will appear here so you can retry, swap manually, or keep them.', glyph='check') }}
     </section>
     {% else %}
     <p class="card-sub swap-tab-note">Previously attempted swaps that failed or had no equivalent-quality smaller version. Excluded from savings estimates until the file changes.</p>
@@ -142,43 +140,14 @@
             <button type="button" class="btn btn-primary btn-small" data-manual-swap data-id="{{ item.id }}" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-efficient="0" data-swap-one="1" data-links-json='{{ (item.links or [])|tojson }}'>Manual swap</button>
             <button type="button" class="btn btn-small" data-replace data-swap-one="1" data-id="{{ item.id }}" data-efficient="0" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-save="{{ item.savings_bytes }}">Try again</button>
             {% endif %}
-            <button type="button" class="btn btn-quiet btn-small" data-swap-ignore data-id="{{ item.id }}" data-title="{{ item.title }}" data-subtitle="{{ item.subtitle or '' }}" data-kind="{{ item.kind }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-reason="{{ item.attempt_reason }}">Ignore</button>
             <a class="btn btn-quiet btn-small" href="{{ item.detail_url }}">Details</a>
-            {{ row_menu(item.title, item.links, (item.resolution or '') ~ (' · ' ~ item.codec if item.codec else '')) }}
+            <span class="look-actions">
+              {{ keep_btn(item.id, item.title, item.subtitle or '', item.kind or '', item.bytes or 0) }}
+              {{ row_menu(item.title, item.links, (item.resolution or '') ~ (' · ' ~ item.codec if item.codec else '')) }}
+            </span>
           </div>
         </div>
         <span data-replace-pending hidden>Checking again…</span>
-      </li>
-      {% endfor %}
-    </ul>
-    {% endif %}
-  </div>
-
-  <div data-swap-panel="ignored"{% if default_tab != 'ignored' %} hidden{% endif %}>
-    {% if not ignored %}
-    <section class="card">
-      {{ state_panel('empty', 'No ignored titles', 'Ignored titles will stay here and out of savings estimates.', glyph='check') }}
-    </section>
-    {% else %}
-    <p class="card-sub swap-tab-note">Titles you chose to skip. They stay out of your swap queue and space-saving estimates.</p>
-    <ul class="group ignored-swaps-list">
-      {% for item in ignored %}
-      {% set is_tv = item.kind != 'movie' %}
-      <li class="look-item ignored-swap-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}">
-        <div class="row look-row has-art">
-          <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
-          <span class="row-text item-text">
-            <span class="row-heading item-heading"><span class="row-title item-title">{{ item.title }}</span></span>
-            <span class="item-meta">
-              <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
-              {% if item.subtitle %}{{ item.subtitle }}{% endif %}
-              {% if item.quality %}<span class="badge">{{ item.quality }}</span>{% endif %}
-            </span>
-            <span class="row-sub">{{ item.ignored_reason }}{% if item.ignored_at %} · {{ item.ignored_at|ago }}{% endif %}</span>
-          </span>
-          <span class="row-value item-size">{{ item.bytes|size }}</span>
-          <button type="button" class="btn btn-quiet btn-small" data-swap-unignore data-id="{{ item.id }}">Un-ignore</button>
-        </div>
       </li>
       {% endfor %}
     </ul>
@@ -218,5 +187,6 @@
      data-start="{{ url_for('preview.api_replace_start') }}"
      data-search="{{ url_for('preview.api_replace_search') }}"
      data-grab="{{ url_for('preview.api_replace_grab') }}"
+     data-keep="{{ url_for('preview.api_keep') }}"
      data-ignore="{{ url_for('preview.api_replace_ignore') }}"></div>
 {% endblock %}

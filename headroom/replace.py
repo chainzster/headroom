@@ -29,10 +29,22 @@ from .sonarr import Sonarr, attach_episode_files
 # A candidate must be clearly smaller, and not a big resolution drop.
 MIN_SAVE_RATIO = 0.15
 RELEASE_SEARCH_TIMEOUT = 180
+MANUAL_SEARCH_TIMEOUT = 55
 _DIAG: ContextVar = ContextVar("replacement_diagnostics", default=None)
 _STALL_SEARCH: ContextVar = ContextVar("replacement_stall_search", default=None)
 _QUEUE_GAP = 15
 _queue_checked = {"at": 0.0}
+
+
+def _remaining_search_timeout(default: int = RELEASE_SEARCH_TIMEOUT, service: str = "Search") -> int:
+    deadline = _SEARCH_DEADLINE.get()
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 1.0:
+        raise ReplaceError(
+            f"{service} search timed out after {MANUAL_SEARCH_TIMEOUT}s. Try again.", 504)
+    return max(2, min(default, int(remaining)))
 
 
 class ReplaceError(RuntimeError):
@@ -292,9 +304,14 @@ def _search_with_diagnostics(cfg: Config, item_id: str, efficient: bool = False,
         "service": "Sonarr" if str(item_id).startswith("season-") else "Radarr",
     }
     token = _DIAG.set(diag)
+    deadline_token = None
+    if manual and _SEARCH_DEADLINE.get() is None:
+        deadline_token = _SEARCH_DEADLINE.set(time.monotonic() + MANUAL_SEARCH_TIMEOUT)
     try:
         return _search(cfg, item_id, efficient, swap, diag, manual=manual)
     finally:
+        if deadline_token is not None:
+            _SEARCH_DEADLINE.reset(deadline_token)
         _DIAG.reset(token)
 
 
@@ -429,7 +446,8 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict,
     diag["hdr"] = hdr
     try:
         found = _live_candidates(
-            cfg, entry, current, current_res, efficient, target, expected, hdr, swap, basis)
+            cfg, entry, current, current_res, efficient, target, expected, hdr, swap, basis,
+            manual=manual)
     except ServiceError as exc:
         service = diag["service"]
         if exc.status == 404:
@@ -439,6 +457,9 @@ def _search(cfg: Config, item_id: str, efficient: bool, swap: bool, diag: Dict,
                 "message": "Not in " + service,
             }
         if _is_timeout(exc):
+            if manual:
+                raise ReplaceError(
+                    f"{service} search timed out after {MANUAL_SEARCH_TIMEOUT}s. Try again.", 504) from None
             raise ReplaceError(service + " search timed out. Try again.", 504) from None
         raise ReplaceError(service + " search failed: " + str(exc), 502) from None
     runtime_min = int(entry.get("_runtime_min") or 0)
@@ -925,10 +946,13 @@ def _swap_lock(item_id: str) -> threading.Lock:
 
 def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
                      efficient: bool, target: Optional[int], expected: Optional[int] = None,
-                     hdr: bool = False, swap: bool = False, basis: Optional[Dict] = None) -> List[Dict]:
+                     hdr: bool = False, swap: bool = False, basis: Optional[Dict] = None,
+                     manual: bool = False) -> List[Dict]:
     item_id = str(entry.get("id") or "")
     if item_id.startswith("movie-"):
-        radarr = Radarr(cfg.radarr_url, cfg.radarr_api_key, timeout=RELEASE_SEARCH_TIMEOUT)
+        radarr = Radarr(
+            cfg.radarr_url, cfg.radarr_api_key,
+            timeout=_remaining_search_timeout(RELEASE_SEARCH_TIMEOUT, "Radarr"))
         raw = _record(radarr.releases(int(item_id.split("-", 1)[1])), current, current_res)
         metadata = {}
         if raw:
@@ -951,7 +975,9 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
     if not item_id.startswith("season-"):
         raise ReplaceError("This item cannot be replaced.")
     _prefix, series_id, season = item_id.split("-")
-    sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key, timeout=RELEASE_SEARCH_TIMEOUT)
+    sonarr = Sonarr(
+        cfg.sonarr_url, cfg.sonarr_api_key,
+        timeout=_remaining_search_timeout(RELEASE_SEARCH_TIMEOUT, "Sonarr"))
     metadata = {}
     if hasattr(sonarr, "series_one"):
         try:
@@ -965,6 +991,7 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
     if stall_context and stall_context.get("episode_id") is not None:
         partial = True
     if not partial:
+        sonarr.timeout = _remaining_search_timeout(RELEASE_SEARCH_TIMEOUT, "Sonarr")
         raw_packs = sonarr.releases(series_id=int(series_id), season_number=int(season))
         # Reject single-episode releases even when fullSeason is omitted.
         season_packs = [item for item in (raw_packs or []) if _is_season_pack(item)]
@@ -980,8 +1007,13 @@ def _live_candidates(cfg: Config, entry: Dict, current: int, current_res: int,
             for row in found:
                 row["full_season"] = True
             return found
+        # Interactive manual swap already has season-pack results to show with warnings;
+        # avoid spending the rest of the 55s HTTP budget looping per episode.
+        if manual and season_packs:
+            return []
     return _episode_bundle(
-        sonarr, int(series_id), int(season), current, current_res, efficient, target, expected, hdr, swap, basis)
+        sonarr, int(series_id), int(season), current, current_res, efficient, target, expected, hdr, swap, basis,
+        manual=manual)
 
 
 _SINGLE_EP_RE = re.compile(r"S\d{1,2}E\d{1,3}(?!-?E\d)", re.I)
@@ -1019,8 +1051,10 @@ def _episode_expected(episode: Dict) -> Optional[int]:
 
 def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, current_res: int,
                     efficient: bool, target: Optional[int], expected: Optional[int] = None,
-                    hdr: bool = False, swap: bool = False, basis: Optional[Dict] = None) -> List[Dict]:
+                    hdr: bool = False, swap: bool = False, basis: Optional[Dict] = None,
+                    manual: bool = False) -> List[Dict]:
     wanted = {match.norm_path(path) for path in (basis or {}).get("flagged_paths") or [] if path}
+    sonarr.timeout = _remaining_search_timeout(RELEASE_SEARCH_TIMEOUT, "Sonarr")
     raw_episodes = attach_episode_files(
         sonarr, series_id, sonarr.episodes(series_id, include_file=True))
     episodes = [
@@ -1060,7 +1094,9 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
             upgrade_expected_file = max(expected_file, model.oversized_expected("tv", ep_runtime, "1080p") if ep_runtime else 0) or None
         ep_id = int(episode["id"])
         ep_file_id = int(info["id"]) if info.get("id") is not None else None
-        return sonarr.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_runtime, ep_hdr, ep_id, ep_file_id
+        ep_timeout = _remaining_search_timeout(RELEASE_SEARCH_TIMEOUT, "Sonarr")
+        ep_client = Sonarr(sonarr.base_url, sonarr.api_key, timeout=ep_timeout) if hasattr(sonarr, "base_url") and hasattr(sonarr, "api_key") else sonarr
+        return ep_client.releases(episode_id=ep_id), file_bytes, expected_file, upgrade_expected_file, ep_runtime, ep_hdr, ep_id, ep_file_id
 
     # Sonarr can take more than a minute per episode. Search at most three
     # episodes at once, and stop if an episode has no suitable replacement.
@@ -1070,6 +1106,9 @@ def _episode_bundle(sonarr: Sonarr, series_id: int, season: int, current: int, c
     for offset in range(0, len(episodes), 3):
         deadline = _SEARCH_DEADLINE.get()
         if deadline is not None and time.monotonic() >= deadline:
+            if manual:
+                raise ReplaceError(
+                    f"Sonarr search timed out after {MANUAL_SEARCH_TIMEOUT}s. Try again.", 504)
             raise ReplaceError("The search took too long and was stopped. The current file was kept.", 504)
         batch = episodes[offset:offset + 3]
         if len(batch) == 1:
@@ -2165,12 +2204,31 @@ def _size_text(value: int) -> str:
     return model.format_size(int(value or 0)).replace("\u00a0", " ")
 
 
+def _swap_notify_kind(title: str) -> str:
+    low = str(title or "").lower()
+    if "skip" in low:
+        return "swap_skipped"
+    if "fail" in low:
+        return "swap_failed"
+    return "swap_complete"
+
+
 def _notify(cfg: Config, store, body: str, item_id: str = "", title: str = "Swap update") -> None:
     try:
         if store is None or library.source_of(cfg) != "live":
             return
+        kind = _swap_notify_kind(title)
+        if hasattr(store, "setting"):
+            try:
+                from . import alerts
+                prefs = alerts.prefs_for(cfg, store)
+            except Exception:
+                prefs = {}
+            if not prefs.get(kind, True):
+                return
         root = (cfg.base_url or "").rstrip("/")
         push.deliver(cfg, store, {"title": title or "Swap update", "body": body,
+                                  "kind": kind,
                                   "url": (root + "/activity") if root else "/activity",
                                   "tag": "headroom-swap-" + item_id if item_id else "headroom-swap"})
     except Exception:

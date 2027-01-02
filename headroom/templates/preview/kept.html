@@ -5,14 +5,14 @@
 {% block content %}
 <header class="page-head">
   <h1>Kept</h1>
-  <p class="lede">Titles you asked Headroom to leave alone. Unkeep puts a title back on the lists it belongs on.</p>
+  <p class="lede">Items you asked Headroom to leave alone across Reclaim and Library fixes. Unkeep puts an item back on the lists it belongs on.</p>
 </header>
 {% include "preview/_reclaim_tabs.html" %}
 <p class="back-link"><a href="{{ url_for('preview.reclaim') }}">‹ Reclaim</a></p>
 
 {% if not kept_items %}
 <section class="card">
-  {{ state_panel('empty', 'Nothing kept', 'Keep a film, show, or season and it will be listed here.', glyph='check') }}
+  {{ state_panel('empty', 'Nothing kept', 'Keep any title, file, or fix and it will be listed here.', glyph='check') }}
 </section>
 {% else %}
 <div class="list-head">
@@ -26,12 +26,20 @@
   <li class="kept-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes }}">
     <label class="row kept-row">
       <input type="checkbox" value="{{ item.id }}" data-kept-pick>
-      {{ poster('movie' if item.kind == 'movie' else 'show', item.poster_url) }}
+      {% if item.kind == 'music' %}
+        <span class="tile tile-music" aria-hidden="true">{{ icon('music') }}</span>
+      {% elif item.kind == 'incomplete' %}
+        <span class="tile tile-other" aria-hidden="true">{{ icon('other') }}</span>
+      {% elif item.kind == 'fix' and not item.poster_url %}
+        <span class="tile tile-other" aria-hidden="true">{{ icon('gear') }}</span>
+      {% else %}
+        {{ poster('movie' if item.kind in ('movie', 'duplicate', 'fix') else 'show', item.poster_url) }}
+      {% endif %}
       <span class="row-text">
-        <span class="row-title">{{ item.title }}{% if item.subtitle %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
-        <span class="row-sub">{{ item.kept_when }}{% if item.kept_by %} · {{ item.kept_by }}{% endif %}</span>
+        <span class="row-title">{{ item.title }}{% if item.subtitle and item.kind in ('season', 'movie', 'show') %} <span class="item-subtitle">{{ item.subtitle }}</span>{% endif %}</span>
+        <span class="row-sub">{% if item.kind_label and item.kind not in ('movie', 'show', 'season') %}{{ item.kind_label }} · {% endif %}{{ item.kept_when }}{% if item.kept_by %} · {{ item.kept_by }}{% endif %}</span>
       </span>
-      <span class="row-value">{{ item.bytes|size }}</span>
+      <span class="row-value">{% if item.bytes %}{{ item.bytes|size }}{% endif %}</span>
     </label>
     <button type="button" class="keep tip-btn" data-unkeep data-id="{{ item.id }}" data-tip="Kept: click to unkeep" aria-pressed="true" aria-label="Kept: click to unkeep {{ item.title }}">
       <span class="keep-on">{{ icon('shield-on') }}</span>

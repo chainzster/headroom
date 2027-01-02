@@ -3412,9 +3412,8 @@
 
   function initSwapIgnore() {
     var config = $("[data-replace-config]");
-    if (!config) return;
-    var ignoreUrl = config.getAttribute("data-ignore") || "";
-    var addUrl = config.getAttribute("data-add") || "";
+    var keepUrl = (config && config.getAttribute("data-keep")) || "";
+    var addUrl = (config && config.getAttribute("data-add")) || "";
     document.addEventListener("click", function (ev) {
       var addBtn = ev.target.closest("[data-swap-add-radarr]");
       if (addBtn && addUrl) {
@@ -3435,43 +3434,64 @@
         });
         return;
       }
-      var igBtn = ev.target.closest("[data-swap-ignore]");
-      if (igBtn && ignoreUrl) {
+      var keepBtn = ev.target.closest("[data-keep-direct]");
+      if (keepBtn && keepUrl) {
         ev.preventDefault();
+        ev.stopPropagation();
+        if (keepBtn.disabled) return;
         var payload = {
-          id: igBtn.getAttribute("data-id") || "",
-          ignore: true,
-          title: igBtn.getAttribute("data-title") || "",
-          subtitle: igBtn.getAttribute("data-subtitle") || "",
-          kind: igBtn.getAttribute("data-kind") || "movie",
-          bytes: Number(igBtn.getAttribute("data-bytes") || 0),
-          quality: igBtn.getAttribute("data-quality") || "",
-          reason: igBtn.getAttribute("data-reason") || "Ignored",
+          id: keepBtn.getAttribute("data-id") || "",
+          kept: true,
+          title: keepBtn.getAttribute("data-title") || "",
+          subtitle: keepBtn.getAttribute("data-subtitle") || "",
+          kind: keepBtn.getAttribute("data-kind") || "",
+          bytes: Number(keepBtn.getAttribute("data-bytes") || 0),
+          path: keepBtn.getAttribute("data-path") || "",
         };
-        setButtonBusy(igBtn, true, "Ignoring…");
-        postJson(ignoreUrl, payload).then(function (res) {
-          if (res && res.error) { setButtonBusy(igBtn, false); showToast(res.error); return; }
-          showToast("Ignored " + (payload.title || "title"));
-          setTimeout(function () { window.location.reload(); }, 250);
+        if (!payload.id) return;
+        keepBtn.disabled = true;
+        keepBtn.setAttribute("aria-pressed", "true");
+        postJson(keepUrl, payload).then(function (res) {
+          if (res && res.error) {
+            keepBtn.disabled = false;
+            keepBtn.setAttribute("aria-pressed", "false");
+            showToast(res.error);
+            return;
+          }
+          showToast("Kept " + (payload.title || "item"));
+          var row = keepBtn.closest("li");
+          if (row) {
+            var list = row.parentElement;
+            var panel = row.closest("[data-swap-panel]");
+            var panelKey = panel ? panel.getAttribute("data-swap-panel") : "";
+            row.classList.add("is-leaving");
+            setTimeout(function () {
+              row.remove();
+              if (panelKey) {
+                var remaining = panel ? $$("li", panel).length : 0;
+                var cntEl = $('[data-swap-tab-count="' + CSS.escape(panelKey) + '"]');
+                if (cntEl) cntEl.textContent = String(remaining);
+                if (remaining === 0) {
+                  window.location.reload();
+                  return;
+                }
+              } else if (list && !$$("li", list).length) {
+                window.location.reload();
+                return;
+              }
+              if (typeof updateSwapSummary === "function") {
+                try { updateSwapSummary(); } catch (e) {}
+              }
+            }, 190);
+          } else {
+            setTimeout(function () { window.location.reload(); }, 250);
+          }
         }).catch(function (err) {
-          setButtonBusy(igBtn, false);
-          showToast((err && err.message) || "Couldn’t ignore title.");
+          keepBtn.disabled = false;
+          keepBtn.setAttribute("aria-pressed", "false");
+          showToast((err && err.message) || "Couldn’t keep item.");
         });
         return;
-      }
-      var unBtn = ev.target.closest("[data-swap-unignore]");
-      if (unBtn && ignoreUrl) {
-        ev.preventDefault();
-        var uid = unBtn.getAttribute("data-id") || "";
-        setButtonBusy(unBtn, true, "Restoring…");
-        postJson(ignoreUrl, { id: uid, ignore: false }).then(function (res) {
-          if (res && res.error) { setButtonBusy(unBtn, false); showToast(res.error); return; }
-          showToast("Title restored to swap list.");
-          setTimeout(function () { window.location.reload(); }, 250);
-        }).catch(function (err) {
-          setButtonBusy(unBtn, false);
-          showToast((err && err.message) || "Couldn’t restore title.");
-        });
       }
     });
   }
@@ -3526,7 +3546,12 @@
       fetch(searchUrl + (searchUrl.indexOf("?") >= 0 ? "&" : "?") + qs, { credentials: "same-origin", cache: "no-store" })
         .then(function (resp) {
           return resp.json().catch(function () { return {}; }).then(function (data) {
-            if (!resp.ok) throw new Error(data.error || ("Search failed (HTTP " + resp.status + ")"));
+            if (!resp.ok) {
+              var fallbackMsg = resp.status === 504
+                ? "Search timed out after 55s waiting for indexers. Try again."
+                : ("Search failed (HTTP " + resp.status + ")");
+              throw new Error(data.error || fallbackMsg);
+            }
             return data;
           });
         })
@@ -3538,7 +3563,7 @@
             bodyEl.appendChild(el("p", "manual-swap-note", data.message));
           }
           if (!releases.length) {
-            bodyEl.appendChild(el("p", "card-sub", "No smaller releases were returned right now. You can open this title directly in Radarr/Sonarr or ignore it."));
+            bodyEl.appendChild(el("p", "card-sub", "No smaller releases were returned right now. You can open this title directly in Radarr/Sonarr or keep it."));
             var actions = el("div", "manual-empty-actions");
             links.forEach(function (lnk) {
               if (!lnk || !lnk.url) return;
@@ -3550,14 +3575,14 @@
               a.textContent = lnk.label || "Open";
               actions.appendChild(a);
             });
-            var ig = el("button", "btn btn-quiet btn-small", "Ignore title");
-            ig.type = "button";
-            ig.addEventListener("click", function () {
+            var kp = el("button", "btn btn-quiet btn-small", "Keep title");
+            kp.type = "button";
+            kp.addEventListener("click", function () {
               dialog.close();
-              var rowBtn = document.querySelector('[data-swap-ignore][data-id="' + CSS.escape(id) + '"]');
+              var rowBtn = document.querySelector('[data-keep-direct][data-id="' + CSS.escape(id) + '"]');
               if (rowBtn) rowBtn.click();
             });
-            actions.appendChild(ig);
+            actions.appendChild(kp);
             bodyEl.appendChild(actions);
             return;
           }
@@ -4014,7 +4039,6 @@
           '<div class="fix-show-actions">' +
           '<button type="button" class="btn btn-small btn-primary" data-pick-match data-id="' + escapeHtml(itemId) + '" data-tvdb="' + escapeHtml(String(best.tvdb_id || "")) + '" data-title="' + escapeHtml(best.title) + '" data-year="' + escapeHtml(String(best.year || 0)) + '">This is right</button>' +
           '<button type="button" class="btn btn-small btn-quiet" data-choose-another data-id="' + escapeHtml(itemId) + '">Choose another</button>' +
-          '<button type="button" class="btn btn-small btn-quiet" data-fix-ignore="' + escapeHtml(itemId) + '">Ignore</button>' +
           '</div></div><div class="fix-picker-alt" data-picker-alt hidden></div>';
         return;
       }
@@ -4032,7 +4056,6 @@
       var searchHtml = '<div class="fix-search-row">' +
         '<input type="search" class="fix-search-input" data-picker-query placeholder="Search ' + (isTv ? 'Sonarr' : 'Radarr') + '…" value="' + escapeHtml(data.query || "") + '">' +
         '<button type="button" class="btn btn-small" data-picker-search data-id="' + escapeHtml(itemId) + '">Search</button>' +
-        '<button type="button" class="btn btn-small btn-quiet" data-fix-ignore="' + escapeHtml(itemId) + '">Ignore</button>' +
         '</div>';
       if (target) {
         target.hidden = false;
@@ -4197,7 +4220,7 @@
         send(apiUrl("data-ignore"), { ids: ids, ignored: true }).then(function (data) {
           dockIgnoreBtn.disabled = false;
           if (!data._ok) {
-            showToast(data.error || "Couldn’t ignore selected items.");
+            showToast(data.error || "Couldn’t keep selected items.");
             return;
           }
           var metaById = {};
@@ -4219,10 +4242,10 @@
           Object.keys(touchedGroups).forEach(function (gk) { recalcGroupCounts(gk); });
           if (typeof data.fixable === "number") updateNavBadge(data.fixable);
           refresh();
-          showToast("Ignored " + ids.length + " item" + (ids.length === 1 ? "" : "s"));
+          showToast("Kept " + ids.length + " item" + (ids.length === 1 ? "" : "s"));
         }).catch(function () {
           dockIgnoreBtn.disabled = false;
-          showToast("Couldn’t ignore selected items.");
+          showToast("Couldn’t keep selected items.");
         });
         return;
       }
@@ -4234,10 +4257,12 @@
         var gKey = row ? (row.getAttribute("data-group") || "") : "";
         var path = row ? (row.getAttribute("data-path") || "") : "";
         ignoreBtn.disabled = true;
+        ignoreBtn.setAttribute("aria-pressed", "true");
         send(apiUrl("data-ignore"), { id: id, ignored: true }).then(function (data) {
           if (!data._ok) {
             ignoreBtn.disabled = false;
-            showToast(data.error || "Couldn’t ignore item.");
+            ignoreBtn.setAttribute("aria-pressed", "false");
+            showToast(data.error || "Couldn’t keep item.");
             return;
           }
           var meta = (data.items && data.items[0]) || {};
@@ -4249,10 +4274,11 @@
           appendIgnoredRow(id, meta.title || title, meta.path || path, meta.group_label || "");
           if (typeof data.fixable === "number") updateNavBadge(data.fixable);
           refresh();
-          showToast("Ignored " + title);
+          showToast("Kept " + title);
         }).catch(function () {
           ignoreBtn.disabled = false;
-          showToast("Couldn’t ignore item.");
+          ignoreBtn.setAttribute("aria-pressed", "false");
+          showToast("Couldn’t keep item.");
         });
         return;
       }

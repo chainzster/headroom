@@ -166,6 +166,21 @@
 </details>
 {% endmacro %}
 
+{% macro keep_btn(item_id, title, subtitle='', kind='', bytes=0, path='', tip='Keep') %}
+<button type="button" class="keep tip-btn" data-keep-direct
+        data-id="{{ item_id }}"
+        data-title="{{ title }}"
+        {% if subtitle %}data-subtitle="{{ subtitle }}"{% endif %}
+        {% if kind %}data-kind="{{ kind }}"{% endif %}
+        data-bytes="{{ bytes or 0 }}"
+        {% if path %}data-path="{{ path }}"{% endif %}
+        data-tip="{{ tip }}"
+        aria-pressed="false"
+        aria-label="Keep {{ title }}">
+  <span class="keep-off">{{ icon('shield') }}</span><span class="keep-on">{{ icon('shield-on') }}</span>
+</button>
+{% endmacro %}
+
 {% macro open_in(links, name) %}
 {% if links %}
 <details class="menu" data-menu>

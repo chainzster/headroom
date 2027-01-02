@@ -1,5 +1,5 @@
 {% extends "preview/base.html" %}
-{% from "preview/_macros.html" import icon, page_head, state_panel, row_menu, poster %}
+{% from "preview/_macros.html" import icon, page_head, state_panel, row_menu, poster, keep_btn %}
 {% block title %}{{ look_title }}{% endblock %}
 
 {% block content %}
@@ -10,9 +10,8 @@
 {% set block = look[look_kind] %}
 {% set is_swap_look = look_kind in ('h264', 'uhd') %}
 {% set attempted = (block.get('attempted') or []) if is_swap_look else [] %}
-{% set ignored = (block.get('ignored') or []) if is_swap_look else [] %}
-{% set has_swap_any = (block['items']|length + attempted|length + ignored|length) > 0 %}
-{% set default_tab = 'active' if block['items'] else ('attempted' if attempted else ('ignored' if ignored else 'active')) %}
+{% set has_swap_any = (block['items']|length + attempted|length) > 0 %}
+{% set default_tab = 'active' if block['items'] else ('attempted' if attempted else 'active') %}
 {% set eff_flag = '1' if look_kind == 'h264' else '0' %}
 
 {% if look_kind == 'incomplete' %}
@@ -20,8 +19,8 @@
 {% elif look_kind == 'h264' %}
   {% if block['items'] %}
   <p class="lede">H.264 copies. A smaller HEVC or AV1 file might save about <span data-older-savings>{{ look.h264.saving_bytes|size }}</span>. That figure is an estimate. Headroom does not transcode on the seedbox.</p>
-  {% elif attempted or ignored %}
-  <p class="lede">All H.264 titles have already been attempted or ignored. Review them in the tabs below.</p>
+  {% elif attempted %}
+  <p class="lede">All H.264 titles have already been attempted. Review them below or manage kept titles in Kept.</p>
   {% else %}
   <p class="lede">H.264 copies eligible for smaller HEVC or AV1 replacements.</p>
   {% endif %}
@@ -59,7 +58,10 @@
       </span>
       <span class="row-value">{{ item.bytes|size }}</span>
     </label>
-    {{ row_menu(item.title, [], item.path) }}
+    <span class="look-actions">
+      {{ keep_btn(item.id, item.title, item.path or '', 'duplicate', item.bytes or 0, item.path or '') }}
+      {{ row_menu(item.title, [], item.path) }}
+    </span>
   </li>
   {% endfor %}
 </ul>
@@ -82,7 +84,7 @@
 </div>
 <ul class="group" data-partials>
   {% for item in block['items'] %}
-  <li class="look-item" data-path="{{ item.path }}" data-bytes="{{ item.bytes }}" data-quality="" data-codec="" data-added="" data-manager="" data-year="">
+  <li class="look-item" data-id="{{ item.id }}" data-path="{{ item.path }}" data-bytes="{{ item.bytes }}" data-quality="" data-codec="" data-added="" data-manager="" data-year="">
     <label class="row partial-row has-art">
       <input type="checkbox" value="{{ item.id }}" data-partial>
       <span class="tile tile-other" aria-hidden="true">{{ icon('other') }}</span>
@@ -90,7 +92,10 @@
       <span class="row-text"><span class="row-title file-name" title="{{ item.name }}"><span class="file-name-start">{{ parts[0] }}</span><span class="file-name-end">{{ parts[1] }}</span></span><span class="row-sub">Incomplete download</span></span>
       <span class="row-value">{{ item.bytes|size }}</span>
     </label>
-    {{ row_menu(item.name, [], item.path) }}
+    <span class="look-actions">
+      {{ keep_btn(item.id, item.name, 'Incomplete download', 'incomplete', item.bytes or 0, item.path or '') }}
+      {{ row_menu(item.name, [], item.path) }}
+    </span>
   </li>
   {% endfor %}
 </ul>
@@ -117,15 +122,12 @@
     <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'attempted' else 'false' }}" class="act-seg-btn{% if default_tab == 'attempted' %} is-active{% endif %}" data-swap-tab="attempted">
       <span>Attempted</span><span class="act-seg-count" data-swap-tab-count="attempted">{{ attempted|length }}</span>
     </button>
-    <button type="button" role="tab" aria-selected="{{ 'true' if default_tab == 'ignored' else 'false' }}" class="act-seg-btn{% if default_tab == 'ignored' %} is-active{% endif %}" data-swap-tab="ignored"{% if not ignored %} hidden{% endif %}>
-      <span>Ignored</span><span class="act-seg-count" data-swap-tab-count="ignored">{{ ignored|length }}</span>
-    </button>
   </div>
 
   <div data-swap-panel="active"{% if default_tab != 'active' %} hidden{% endif %}>
   {% if not block['items'] %}
     <section class="card">
-      {{ state_panel('empty', 'Nothing left to swap', 'Every remaining title has already been attempted or ignored.', glyph='check') }}
+      {{ state_panel('empty', 'Nothing left to swap', 'Every remaining title has already been attempted or kept.', glyph='check') }}
     </section>
   {% else %}
     <div class="list-head">
@@ -153,7 +155,10 @@
           <span class="row-value item-size">{{ item.bytes|size }}</span>
           <button type="button" class="btn btn-small" data-replace data-id="{{ item.id }}" data-efficient="{{ eff_flag }}" data-title="{{ item.title }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}">Swap</button>
         </div>
-        {{ row_menu(item.title or item.name, item.links, item.path or '') }}
+        <span class="look-actions">
+          {{ keep_btn(item.id, item.title or item.name, item.subtitle or '', item.kind or '', item.bytes or 0, item.path or '') }}
+          {{ row_menu(item.title or item.name, item.links, item.path or '') }}
+        </span>
         <span data-replace-pending hidden>Downloading smaller version</span>
       </li>
       {% endfor %}
@@ -170,7 +175,7 @@
   <div data-swap-panel="attempted"{% if default_tab != 'attempted' %} hidden{% endif %}>
     {% if not attempted %}
     <section class="card">
-      {{ state_panel('empty', 'No attempted swaps yet', 'Failed or skipped swaps will appear here so you can retry, swap manually, or ignore them.', glyph='check') }}
+      {{ state_panel('empty', 'No attempted swaps yet', 'Failed or skipped swaps will appear here so you can retry, swap manually, or keep them.', glyph='check') }}
     </section>
     {% else %}
     <p class="card-sub swap-tab-note">{% if look_kind == 'h264' %}Previously attempted swaps that failed or had no equivalent-quality smaller HEVC or AV1 copy. Excluded from estimates until the file changes.{% else %}Previously attempted swaps that failed or had no equivalent-quality smaller version. Excluded from estimates until the file changes.{% endif %}</p>
@@ -202,43 +207,14 @@
             <button type="button" class="btn btn-primary btn-small" data-manual-swap data-id="{{ item.id }}" data-title="{{ item.title or item.name }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-efficient="{{ eff_flag }}" data-swap-one="0" data-links-json='{{ (item.links or [])|tojson }}'>Manual swap</button>
             <button type="button" class="btn btn-small" data-replace data-id="{{ item.id }}" data-efficient="{{ eff_flag }}" data-swap-one="0" data-title="{{ item.title or item.name }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}">Try again</button>
             {% endif %}
-            <button type="button" class="btn btn-quiet btn-small" data-swap-ignore data-id="{{ item.id }}" data-title="{{ item.title or item.name }}" data-subtitle="{{ item.subtitle or '' }}" data-kind="{{ item.kind }}" data-bytes="{{ item.bytes }}" data-quality="{{ item.quality or '' }}" data-reason="{{ item.attempt_reason }}">Ignore</button>
             <a class="btn btn-quiet btn-small" href="{{ item.detail_url }}">Details</a>
-            {{ row_menu(item.title or item.name, item.links, item.path or '') }}
+            <span class="look-actions">
+              {{ keep_btn(item.id, item.title or item.name, item.subtitle or '', item.kind or '', item.bytes or 0, item.path or '') }}
+              {{ row_menu(item.title or item.name, item.links, item.path or '') }}
+            </span>
           </div>
         </div>
         <span data-replace-pending hidden>Checking again…</span>
-      </li>
-      {% endfor %}
-    </ul>
-    {% endif %}
-  </div>
-
-  <div data-swap-panel="ignored"{% if default_tab != 'ignored' %} hidden{% endif %}>
-    {% if not ignored %}
-    <section class="card">
-      {{ state_panel('empty', 'No ignored titles', 'Ignored titles will stay here and out of savings estimates.', glyph='check') }}
-    </section>
-    {% else %}
-    <p class="card-sub swap-tab-note">Titles you chose to skip. They stay out of your swap queue and space-saving estimates.</p>
-    <ul class="group ignored-swaps-list">
-      {% for item in ignored %}
-      {% set is_tv = item.kind == 'show' or item.kind == 'season' %}
-      <li class="look-item ignored-swap-item" data-id="{{ item.id }}" data-bytes="{{ item.bytes or 0 }}">
-        <div class="row look-row has-art">
-          <span class="art">{{ poster('show' if is_tv else 'movie', item.poster_url) }}</span>
-          <span class="row-text item-text">
-            <span class="row-heading item-heading"><span class="row-title item-title">{{ item.title or item.name }}</span></span>
-            <span class="item-meta">
-              <span class="type-icon" title="{{ 'TV Show' if is_tv else 'Movie' }}">{{ icon('season' if is_tv else 'movie') }}<span class="sr-only">{{ 'TV Show' if is_tv else 'Movie' }}</span></span>
-              {% if item.subtitle %}{{ item.subtitle }}{% endif %}
-              {% if item.quality %}<span class="badge">{{ item.quality }}</span>{% endif %}
-            </span>
-            <span class="row-sub">{{ item.ignored_reason }}{% if item.ignored_at %} · {{ item.ignored_at|ago }}{% endif %}</span>
-          </span>
-          <span class="row-value item-size">{{ item.bytes|size }}</span>
-          <button type="button" class="btn btn-quiet btn-small" data-swap-unignore data-id="{{ item.id }}">Un-ignore</button>
-        </div>
       </li>
       {% endfor %}
     </ul>
@@ -257,6 +233,9 @@
       </span>
       <span class="row-value item-size">{{ item.bytes|size }}</span>
     </div>
+    <span class="look-actions">
+      {{ keep_btn(item.id, item.title or item.name, (item.files|count ~ ' files') if item.files else (item.subtitle or ''), 'music', item.bytes or 0, item.path or '') }}
+    </span>
   </li>
   {% endfor %}
 </ul>
@@ -294,6 +273,7 @@
      data-start="{{ url_for('preview.api_replace_start') }}"
      data-search="{{ url_for('preview.api_replace_search') }}"
      data-grab="{{ url_for('preview.api_replace_grab') }}"
+     data-keep="{{ url_for('preview.api_keep') }}"
      data-ignore="{{ url_for('preview.api_replace_ignore') }}"></div>
 <dialog class="sheet" data-duplicate-sheet aria-labelledby="duplicate-title">
   <div class="sheet-inner">

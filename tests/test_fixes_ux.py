@@ -230,17 +230,21 @@ def test_match_and_ignore_endpoints(tmp_path):
     assert m.status_code == 200
     assert m.get_json()["ok"] is True
 
-    # Ignore fan-edit -> removed from active count, appears in Ignored section
+    # Keep/ignore fan-edit -> removed from /fixes, appears in unified /reclaim/kept
     ig = client.post("/headroom/api/fixes/ignore", headers=headers, json={"id": "fix-fanedit", "ignored": True})
     assert ig.status_code == 200
     html = client.get("/headroom/fixes").data.decode("utf-8")
-    assert 'data-ignored-id="fix-fanedit"' in html
+    assert 'data-id="fix-fanedit"' not in html
+    kept_html = client.get("/headroom/reclaim/kept").data.decode("utf-8")
+    assert 'data-id="fix-fanedit"' in kept_html
 
-    # Un-ignore -> restored
-    unig = client.post("/headroom/api/fixes/ignore", headers=headers, json={"id": "fix-fanedit", "ignored": False})
+    # Unkeep via /api/unkeep -> restored to /fixes and removed from /reclaim/kept
+    unig = client.post("/headroom/api/unkeep", headers=headers, json={"id": "fix-fanedit"})
     assert unig.status_code == 200
     html2 = client.get("/headroom/fixes").data.decode("utf-8")
-    assert 'data-ignored-id="fix-fanedit"' not in html2
+    assert 'data-id="fix-fanedit"' in html2
+    kept_html2 = client.get("/headroom/reclaim/kept").data.decode("utf-8")
+    assert 'data-id="fix-fanedit"' not in kept_html2
 
 
 def test_oversized_history_loads_and_js_calls_loadItemHistory(tmp_path):
