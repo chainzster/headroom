@@ -279,6 +279,164 @@ def test_swap_completion_triggers_plex_refresh(tmp_path, monkeypatch):
     assert saved["saved_bytes"] == 7 * G
 
 
+def test_plex_refresh_scopes_section_auto_matches_and_restores_added_at(tmp_path, monkeypatch):
+    movies_root = tmp_path / "Movies"
+    movie_dir = movies_root / "28 Years Later The Bone Temple (2026)"
+    movie_dir.mkdir(parents=True)
+    new_file = movie_dir / "28 Years Later (2026).mkv"
+    new_file.write_bytes(b"video")
+    sports_root = tmp_path / "Sports"
+    sports_root.mkdir()
+    (sports_root / "Game.mkv").write_bytes(b"game")
+
+    sections_xml = (
+        '<MediaContainer>'
+        '<Directory key="1" type="movie" title="Movies"><Location path="%s"/></Directory>'
+        '<Directory key="4" type="movie" title="Sports"><Location path="%s"/></Directory>'
+        '</MediaContainer>' % (movies_root, sports_root)
+    ).encode("utf-8")
+
+    state = {"matched": False, "added_at": 1798838604}
+
+    def _section_all_xml():
+        guid = "plex://movie/66233b1bb07ed996b70874e5" if state["matched"] else "local://296603"
+        return (
+            '<MediaContainer>'
+            '<Video ratingKey="296603" type="movie" title="28 Years Later the Bone Temple" '
+            'year="2026" guid="%s" addedAt="%d">'
+            '<Media><Part file="%s"/></Media>'
+            '</Video>'
+            '</MediaContainer>' % (guid, state["added_at"], new_file)
+        ).encode("utf-8")
+
+    matches_xml = (
+        '<MediaContainer>'
+        '<SearchResult guid="plex://movie/66233b1bb07ed996b70874e5" name="28 Years Later: The Bone Temple" year="2026"/>'
+        '</MediaContainer>'
+    ).encode("utf-8")
+
+    def handler(method, path, query):
+        if path == "/library/sections":
+            return _Resp(sections_xml)
+        if path == "/library/sections/1/all" and method == "GET":
+            return _Resp(_section_all_xml())
+        if path == "/library/sections/1/all" and method == "PUT":
+            state["added_at"] = int(query["addedAt.value"][0])
+            return _Resp(b"")
+        if path == "/library/metadata/296603/matches":
+            return _Resp(matches_xml)
+        if path == "/library/metadata/296603/match" and method == "PUT":
+            state["matched"] = True
+            return _Resp(b"")
+        return _Resp(b"")
+
+    calls = _install_urlopen(monkeypatch, handler)
+
+    ok = plex.safe_refresh_and_empty_trash(
+        "http://plex.local:32400", "tok",
+        media_type="movie",
+        folder=str(movie_dir),
+        verify_paths=[str(new_file)],
+        delay=0,
+        title="28 Years Later: The Bone Temple",
+        year=2026,
+        orig_added_at=1798754711,
+        wait_for_scan=True,
+        poll_timeout=1.0,
+    )
+    assert ok is True
+    # Only section 1 (Movies) refreshed & emptied — section 4 (Sports) never touched!
+    assert any(m == "GET" and p == "/library/sections/1/refresh" and q.get("path") == [str(movie_dir)] for m, p, q in calls)
+    assert not any("/sections/4/" in p for _, p, _ in calls)
+    # Auto-matched local:// item BEFORE emptyTrash
+    match_idx = next(i for i, (m, p, _) in enumerate(calls) if m == "PUT" and p == "/library/metadata/296603/match")
+    trash_idx = next(i for i, (m, p, _) in enumerate(calls) if m == "PUT" and p == "/library/sections/1/emptyTrash")
+    assert match_idx < trash_idx
+    # Restored original addedAt
+    assert state["added_at"] == 1798754711
+
+    # skip_empty_trash=True still refreshes and preserves addedAt without emptying trash
+    calls.clear()
+    state["added_at"] = 1798838604
+    ok_skip = plex.safe_refresh_and_empty_trash(
+        "http://plex.local:32400", "tok",
+        media_type="movie",
+        folder=str(movie_dir),
+        verify_paths=[str(new_file)],
+        delay=0,
+        title="28 Years Later: The Bone Temple",
+        year=2026,
+        orig_added_at=1798754711,
+        skip_empty_trash=True,
+        wait_for_scan=True,
+        poll_timeout=1.0,
+    )
+    assert ok_skip is True
+    assert not any(p.endswith("/emptyTrash") for _, p, _ in calls)
+    assert state["added_at"] == 1798754711
+
+
+def test_refresh_plex_after_swap_defers_trash_when_sibling_active(tmp_path, monkeypatch):
+    movie_dir = tmp_path / "Movies" / "Film A (2024)"
+    movie_dir.mkdir(parents=True)
+    new_file = movie_dir / "Film A (2024).mkv"
+    new_file.write_bytes(b"data")
+
+    cfg = SimpleNamespace(
+        base_url="/headroom", library_source="live", origin="",
+        radarr_url="http://radarr", radarr_api_key="rk",
+        sonarr_url="http://sonarr", sonarr_api_key="sk", tr_enabled=False,
+    )
+    store = Store(tmp_path / "headroom.db")
+    store.save_replace_job("movie-10", {
+        "title": "Film A", "state": "grabbed", "plex_added_at": 1700000000,
+    })
+    store.save_replace_job("movie-11", {
+        "title": "Film B", "state": "downloading", "background": True,
+    })
+
+    class FakeRadarr:
+        def __init__(self, *a, **k):
+            pass
+        def movie(self, mid):
+            return {
+                "id": mid, "title": "Film A", "year": 2024,
+                "path": str(movie_dir),
+                "added": "2023-05-01T10:00:00Z",
+                "movieFile": {"path": str(new_file)},
+            }
+
+    class SyncThread:
+        def __init__(self, target, **kwargs):
+            self._target = target
+        def start(self):
+            self._target()
+
+    seen = []
+    monkeypatch.setattr(library, "source_of", lambda c: "live")
+    monkeypatch.setattr(replace, "Radarr", FakeRadarr)
+    monkeypatch.setattr(replace.threading, "Thread", SyncThread)
+    monkeypatch.setattr("headroom.fixes.plex_access", lambda c: ("http://plex.local", "tok"))
+    monkeypatch.setattr(plex, "safe_refresh_and_empty_trash", lambda *a, **kw: (seen.append(kw), True)[1])
+
+    replace._refresh_plex_after_swap(cfg, "movie-10", store=store)
+    assert len(seen) == 1
+    assert seen[0]["folder"] == str(movie_dir)
+    assert seen[0]["title"] == "Film A"
+    assert seen[0]["year"] == 2024
+    assert seen[0]["orig_added_at"] == 1700000000
+    assert seen[0]["skip_empty_trash"] is True
+    assert seen[0]["wait_for_scan"] is True
+    assert "deferred" in store.replace_jobs()["movie-10"]["services"]["plex"]["detail"].lower()
+
+    # Once sibling completes, emptyTrash is no longer deferred
+    store.save_replace_job("movie-11", {"title": "Film B", "state": "grabbed"})
+    replace._refresh_plex_after_swap(cfg, "movie-10", store=store)
+    assert len(seen) == 2
+    assert seen[1]["skip_empty_trash"] is False
+    store.close()
+
+
 def test_quality_ranking_prefers_healthy_webdl_atmos_over_micro_webrip_and_keeps_bone_titles():
     runtime_min = 106
     rows = [

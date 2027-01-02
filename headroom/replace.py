@@ -1170,6 +1170,8 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
         "original_quality": str(entry.get("quality") or ""),
         "original_codec": str(entry.get("codec") or ""),
         "original_path": str(entry.get("path") or ""),
+        "original_year": int(entry.get("year") or 0),
+        "plex_added_at": int(entry.get("added_ts") or 0),
         "guid": guid,
         "indexer_id": indexer_id,
     }
@@ -1215,18 +1217,25 @@ def grab(cfg: Config, store, item_id: str, guid: str, indexer_id: int,
             job["swap"] = bool(previous["swap"])
         if previous.get("swap_mode"):
             job["swap_mode"] = previous["swap_mode"]
+    if previous.get("plex_added_at") and not job.get("plex_added_at"):
+        job["plex_added_at"] = int(previous["plex_added_at"])
+    if previous.get("original_year") and not job.get("original_year"):
+        job["original_year"] = int(previous["original_year"])
     if previous.get("background") and not isinstance(release, dict):
         for key in (
             "background", "swap", "efficient", "swap_mode", "notified", "started_at",
             "saved_bytes", "release_bytes", "release_title",
             "release_quality", "release_codec", "release_resolution",
             "release_indexer", "release_group", "release_seeders", "release_cf_score",
-            "original_quality", "original_codec", "original_path", "services",
+            "original_quality", "original_codec", "original_path", "original_year",
+            "plex_added_at", "services",
         ):
             if key in previous and previous[key] not in (None, ""):
                 job[key] = dict(previous[key]) if key == "services" and isinstance(previous[key], dict) else previous[key]
         if previous.get("title"):
             job["title"] = previous["title"]
+    if library.source_of(cfg) == "live":
+        _capture_plex_added_at(cfg, item_id, job)
     if library.source_of(cfg) != "live":
         job["state"] = "grabbed"
         job["message"] = "Grabbed. The sample keeps the current file until a smaller version would be imported."
@@ -2183,6 +2192,149 @@ def _update_plex_service(store, item_id: str, status: str, detail: str) -> None:
         log.warning("Could not persist Plex service status for %s", item_id)
 
 
+def _iso_to_epoch(value: Any) -> int:
+    if not value:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip()
+    if not text:
+        return 0
+    try:
+        from datetime import datetime, timezone
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return 0
+
+
+def _capture_plex_added_at(cfg: Config, item_id: str, job: Dict[str, Any]) -> None:
+    """Best-effort lookup of Plex's original addedAt before the file is replaced."""
+    try:
+        from . import fixes, plex
+        server_url, token = fixes.plex_access(cfg)
+        if not server_url or not token:
+            return
+        media_type = "movie" if str(item_id).startswith("movie-") else ("show" if str(item_id).startswith("season-") else "")
+        orig_path = str(job.get("original_path") or "")
+        folder = orig_path if (orig_path and os.path.isdir(orig_path)) else (os.path.dirname(orig_path) if orig_path else "")
+        if not folder and str(item_id).startswith("movie-") and getattr(cfg, "radarr_url", "") and getattr(cfg, "radarr_api_key", ""):
+            try:
+                movie = Radarr(cfg.radarr_url, cfg.radarr_api_key, timeout=8).movie(int(str(item_id).split("-", 1)[1]))
+                folder = str(movie.get("path") or "")
+                if folder and not job.get("original_path"):
+                    job["original_path"] = folder
+                if movie.get("year") and not job.get("original_year"):
+                    job["original_year"] = int(movie["year"])
+                radarr_ts = _iso_to_epoch(movie.get("added"))
+                if radarr_ts and not job.get("plex_added_at"):
+                    job["plex_added_at"] = radarr_ts
+            except (ServiceError, ValueError):
+                pass
+        if folder:
+            plex_ts = plex.item_added_at_for_folder(
+                server_url, token, folder, media_type=media_type, title=str(job.get("title") or ""))
+            if plex_ts > 0:
+                job["plex_added_at"] = plex_ts
+    except Exception:
+        return
+
+
+def _swap_plex_context(cfg: Config, item_id: str, job: Dict[str, Any],
+                       folder: str = "", verify_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Resolve folder, replacement file paths, clean title/year, and original addedAt for a swapped item."""
+    ctx_folder = str(folder or "")
+    ctx_verify = list(verify_paths or [])
+    ctx_title = str(job.get("title") or "")
+    ctx_year = int(job.get("original_year") or 0) or None
+    ctx_added = int(job.get("plex_added_at") or 0)
+
+    if str(item_id).startswith("movie-") and getattr(cfg, "radarr_url", "") and getattr(cfg, "radarr_api_key", ""):
+        try:
+            mid = int(str(item_id).split("-", 1)[1])
+            movie = Radarr(cfg.radarr_url, cfg.radarr_api_key, timeout=15).movie(mid)
+            if not ctx_folder:
+                ctx_folder = str(movie.get("path") or "")
+            mf = movie.get("movieFile") or {}
+            mf_path = str(mf.get("path") or "")
+            if not mf_path and ctx_folder and mf.get("relativePath"):
+                mf_path = os.path.join(ctx_folder, str(mf["relativePath"]))
+            if mf_path and mf_path not in ctx_verify:
+                ctx_verify.append(mf_path)
+            if movie.get("title"):
+                ctx_title = str(movie["title"])
+            if movie.get("year"):
+                ctx_year = int(movie["year"])
+            if not ctx_added:
+                ctx_added = _iso_to_epoch(movie.get("added"))
+        except (ServiceError, ValueError):
+            pass
+    elif str(item_id).startswith("season-") and getattr(cfg, "sonarr_url", "") and getattr(cfg, "sonarr_api_key", ""):
+        try:
+            parts = str(item_id).split("-")
+            sid, snum = int(parts[1]), int(parts[2])
+            sonarr = Sonarr(cfg.sonarr_url, cfg.sonarr_api_key, timeout=15)
+            series = sonarr.series_one(sid)
+            series_path = str(series.get("path") or "")
+            if series.get("title"):
+                ctx_title = str(series["title"])
+            if series.get("year"):
+                ctx_year = int(series["year"])
+            season_files = [
+                str(ef.get("path") or "")
+                for ef in (sonarr.episode_files(sid) or [])
+                if int(ef.get("seasonNumber") if ef.get("seasonNumber") is not None else -1) == snum and ef.get("path")
+            ]
+            if season_files and not ctx_verify:
+                ctx_verify.extend(season_files)
+            if not ctx_folder:
+                dirs = {os.path.dirname(p) for p in season_files if p}
+                ctx_folder = next(iter(dirs)) if len(dirs) == 1 else series_path
+            if not ctx_added:
+                ctx_added = _iso_to_epoch(series.get("added"))
+        except (ServiceError, ValueError, IndexError):
+            pass
+
+    if not ctx_folder:
+        orig_path = str(job.get("original_path") or "")
+        if orig_path:
+            ctx_folder = orig_path if os.path.isdir(orig_path) else os.path.dirname(orig_path)
+
+    return {
+        "folder": ctx_folder,
+        "verify_paths": ctx_verify or None,
+        "title": ctx_title,
+        "year": ctx_year,
+        "orig_added_at": ctx_added,
+    }
+
+
+def _sibling_swaps_active(store, item_id: str, media_type: str) -> bool:
+    """Return True if another swap in the same Plex section type is actively downloading or importing."""
+    if store is None or not media_type:
+        return False
+    prefix = "movie-" if media_type == "movie" else ("season-" if media_type == "show" else "")
+    if not prefix:
+        return False
+    try:
+        jobs = store.replace_jobs() or {}
+    except Exception:
+        return False
+    for other_id, other in jobs.items():
+        if str(other_id) == str(item_id) or not str(other_id).startswith(prefix):
+            continue
+        if not isinstance(other, dict) or swap_done(other):
+            continue
+        st = str(other.get("state") or "")
+        if st in ("downloading", "grabbing", "importing", "pending", "waiting") or other.get("import_pending"):
+            return True
+    return False
+
+
 def _refresh_plex_after_swap(cfg: Config, item_id: str, folder: str = "",
                              verify_paths: Optional[List[str]] = None,
                              store=None) -> None:
@@ -2197,15 +2349,32 @@ def _refresh_plex_after_swap(cfg: Config, item_id: str, folder: str = "",
             if not server_url or not token:
                 _update_plex_service(store, item_id, "skipped", "Plex not configured")
                 return
+            job = dict((store.replace_jobs() or {}).get(item_id) or {}) if store is not None else {}
+            ctx = _swap_plex_context(cfg, item_id, job, folder=folder, verify_paths=verify_paths)
+            defer_trash = _sibling_swaps_active(store, item_id, media_type)
             res = plex.safe_refresh_and_empty_trash(
-                server_url, token, media_type=media_type, folder=folder, verify_paths=verify_paths)
+                server_url, token,
+                media_type=media_type,
+                folder=ctx["folder"],
+                verify_paths=ctx["verify_paths"],
+                title=ctx["title"],
+                year=ctx["year"],
+                orig_added_at=ctx["orig_added_at"],
+                skip_empty_trash=defer_trash,
+                wait_for_scan=bool(ctx["folder"]),
+            )
+            ok_detail = (
+                "Library refreshed (trash cleanup deferred while other swaps finish)"
+                if defer_trash
+                else "Library refreshed and stale entries emptied"
+            )
             if isinstance(res, dict):
                 if res.get("emptied") or (res.get("refreshed") and not res.get("skipped")):
-                    _update_plex_service(store, item_id, "updated", "Library refreshed and stale entries emptied")
+                    _update_plex_service(store, item_id, "updated", ok_detail)
                 else:
                     _update_plex_service(store, item_id, "skipped", str(res.get("reason") or "Plex refresh skipped"))
             elif res:
-                _update_plex_service(store, item_id, "updated", "Library refreshed and stale entries emptied")
+                _update_plex_service(store, item_id, "updated", ok_detail)
             else:
                 _update_plex_service(store, item_id, "skipped", "Refresh skipped while mount or file check was pending")
         except Exception as exc:
@@ -2249,6 +2418,8 @@ def _start_background(cfg: Config, store, ids: List[str], swap: bool = False,
         orig_quality = ""
         orig_codec = ""
         orig_path = ""
+        orig_year = 0
+        orig_added = 0
         try:
             entry = _entry(item_id)
             title = _display_title(entry)
@@ -2256,6 +2427,8 @@ def _start_background(cfg: Config, store, ids: List[str], swap: bool = False,
             orig_quality = str(entry.get("quality") or "")
             orig_codec = str(entry.get("codec") or "")
             orig_path = str(entry.get("path") or "")
+            orig_year = int(entry.get("year") or 0)
+            orig_added = int(entry.get("added_ts") or 0)
         except ReplaceError:
             title = item_id
         now = int(time.time())
@@ -2269,6 +2442,8 @@ def _start_background(cfg: Config, store, ids: List[str], swap: bool = False,
             "original_quality": orig_quality or str(previous.get("original_quality") or ""),
             "original_codec": orig_codec or str(previous.get("original_codec") or ""),
             "original_path": orig_path or str(previous.get("original_path") or ""),
+            "original_year": orig_year or int(previous.get("original_year") or 0),
+            "plex_added_at": orig_added or int(previous.get("plex_added_at") or 0),
             "notified": False, "message": "Queued",
         }
         if previous.get("retry_previous"):
